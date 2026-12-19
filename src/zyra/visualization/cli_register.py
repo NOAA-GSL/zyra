@@ -641,7 +641,14 @@ def register_cli(subparsers: Any) -> None:
             "(e.g. 1e9 for kg m-3 to ug m-3); say the new units with --units"
         ),
     )
-    p_va.add_argument("--units", help="Units of the scaled field, for the readout")
+    p_va.add_argument(
+        "--units",
+        help=(
+            "Units of the scaled field, for the readout and the publish check; "
+            "required unless --extinction palette (an amount per volume of air, "
+            "e.g. 'ug m-3')"
+        ),
+    )
     p_va.add_argument(
         "--cmap-file",
         dest="cmap_file",

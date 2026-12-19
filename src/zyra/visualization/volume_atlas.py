@@ -229,12 +229,6 @@ def select_records(
     the height of that level is unknown and the column cannot be placed.
     ``level_type`` picks the family when a file carries both.
     """
-    for rec in records:
-        if "." in rec.number and rec.var in (var, height_var):
-            raise ValueError(
-                f"record {rec.number} ({rec.label}) is a GRIB sub-message; "
-                "sub-messages are not supported"
-            )
     kinds = [level_type] if level_type else list(LEVEL_KINDS)
     if level_type and level_type not in LEVEL_KINDS:
         raise ValueError(
@@ -243,10 +237,12 @@ def select_records(
     found: dict[str, tuple[dict[str, IdxRecord], dict[str, IdxRecord]]] = {}
     for kind in kinds:
         rx = LEVEL_KINDS[kind][0]
-        fields = {r.level: r for r in records if r.var == var and rx.match(r.level)}
-        heights = {
-            r.level: r for r in records if r.var == height_var and rx.match(r.level)
-        }
+        fields = _unique_by_level(
+            [r for r in records if r.var == var and rx.match(r.level)]
+        )
+        heights = _unique_by_level(
+            [r for r in records if r.var == height_var and rx.match(r.level)]
+        )
         if len(fields) >= 2:
             found[kind] = (fields, heights)
     if not found:
@@ -293,7 +289,7 @@ def select_records(
         near_rec = near[0]
         near_m = float(m.group(1))
 
-    return Selection(
+    sel = Selection(
         level_kind=kind,
         levels=levels,
         field=tuple(fields[lv] for lv in levels),
@@ -302,6 +298,33 @@ def select_records(
         near_surface=near_rec,
         near_surface_m=near_m,
     )
+    # A sub-message shares its parent's offset, so its byte range is the
+    # whole parent's: decoding "it" would decode the parent.
+    for rec in sel.records():
+        if "." in rec.number:
+            raise ValueError(
+                f"record {rec.number} ({rec.label}) is a GRIB sub-message; "
+                "sub-messages are not supported"
+            )
+    return sel
+
+
+def _unique_by_level(records: Sequence[IdxRecord]) -> dict[str, IdxRecord]:
+    """``records`` by level, refusing a label the inventory lists twice.
+
+    Two records with one label (a file that concatenates two analyses, a
+    duplicated message) would leave the choice between them to whichever
+    came last; which one is the field is not something to guess.
+    """
+    out: dict[str, IdxRecord] = {}
+    for rec in records:
+        if rec.level in out:
+            raise ValueError(
+                f"the inventory lists {rec.label} twice (records {out[rec.level].number} "
+                f"and {rec.number}); which is the field is ambiguous"
+            )
+        out[rec.level] = rec
+    return out
 
 
 # --- fetching -------------------------------------------------------------------
@@ -378,33 +401,87 @@ def fetch_messages(
     """
     ordered = sorted(records, key=lambda r: r.offset)
     if is_remote(src):
-        from zyra.utils.io_utils import read_bytes_any
-
-        pattern = "^(?:" + "|".join(re.escape(r.number) for r in ordered) + "):"
-        try:
-            blob = read_bytes_any(src, idx_pattern=pattern, unsigned=unsigned)
-        except RuntimeError as exc:
-            raise ValueError(str(exc)) from exc
-        msgs = split_grib2(blob)
+        chunks = _fetch_ranges(src, ordered, unsigned=unsigned)
     else:
-        msgs = []
+        chunks = []
         with Path(src).open("rb") as fh:
             for rec in ordered:
                 fh.seek(rec.offset)
-                chunk = fh.read() if rec.end is None else fh.read(rec.end - rec.offset)
-                got = split_grib2(chunk) if chunk.startswith(b"GRIB") else []
-                if not got:
-                    raise ValueError(
-                        f"{src}: no GRIB2 message at offset {rec.offset} "
-                        f"({rec.label}); does the .idx belong to this file?"
-                    )
-                msgs.append(got[0])
-    if len(msgs) != len(ordered):
-        raise ValueError(
-            f"{src}: fetched {len(msgs)} GRIB2 messages for {len(ordered)} records"
-        )
-    by_offset = {rec.offset: msg for rec, msg in zip(ordered, msgs, strict=True)}
+                if rec.end is not None:
+                    chunks.append(fh.read(rec.end - rec.offset))
+                    continue
+                # The last record: read its declared length, not the rest
+                # of the file.
+                head = fh.read(16)
+                length = (
+                    int.from_bytes(head[8:16], "big")
+                    if len(head) == 16 and head.startswith(b"GRIB")
+                    else 0
+                )
+                chunks.append(head + fh.read(max(0, length - 16)))
+    by_offset = {}
+    for rec, chunk in zip(ordered, chunks, strict=True):
+        got = split_grib2(chunk) if chunk.startswith(b"GRIB") else []
+        if not got:
+            raise ValueError(
+                f"{src}: no GRIB2 message at offset {rec.offset} "
+                f"({rec.label}); does the .idx belong to this file?"
+            )
+        by_offset[rec.offset] = got[0]
     return [by_offset[rec.offset] for rec in records]
+
+
+def _range_header(rec: IdxRecord) -> str:
+    return (
+        f"bytes={rec.offset}-"
+        if rec.end is None
+        else f"bytes={rec.offset}-{rec.end - 1}"
+    )
+
+
+def _fetch_ranges(
+    src: str, ordered: Sequence[IdxRecord], *, unsigned: bool = False
+) -> list[bytes]:
+    """Each record's bytes from a URL, by the ranges the parsed ``.idx`` gives.
+
+    The ranges come from the records already selected, not from a second
+    read of the ``.idx``, so the bytes are the ones the selection named.
+    Every range but an open-ended last one has a known length, and a
+    short or long answer is refused rather than split on a guess.
+    """
+    ranges = [_range_header(r) for r in ordered]
+    try:
+        if src.startswith("s3://"):
+            from zyra.connectors.backends import s3 as s3_backend
+
+            blob = s3_backend.download_byteranges(src, None, ranges, unsigned=unsigned)
+        else:
+            from zyra.connectors.backends import http as http_backend
+
+            blob = http_backend.download_byteranges(src, ranges)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"could not fetch {src}: {exc}") from exc
+    known = [r.end - r.offset for r in ordered if r.end is not None]
+    open_ended = len(known) < len(ordered)
+    expected = sum(known)
+    if len(blob) < expected or (not open_ended and len(blob) != expected):
+        raise ValueError(
+            f"{src}: fetched {len(blob)} bytes for {len(ordered)} records whose "
+            f"ranges add to {expected}{' and more' if open_ended else ''}"
+        )
+    chunks = []
+    pos = 0
+    for rec in ordered:
+        if rec.end is None:
+            chunks.append(blob[pos:])
+            pos = len(blob)
+        else:
+            n = rec.end - rec.offset
+            chunks.append(blob[pos : pos + n])
+            pos += n
+    return chunks
 
 
 # --- decoding -------------------------------------------------------------------
@@ -422,6 +499,12 @@ class Decoded:
     level: float
     lat: np.ndarray | None = None
     lon: np.ndarray | None = None
+    #: When the field is valid, UTC, ``YYYY-MM-DDTHH:MMZ``; None when the
+    #: message does not say (or a test's stand-in leaves it out).
+    valid: str | None = None
+    #: ``(discipline, parameterCategory, parameterNumber)``: what the
+    #: field is, whatever the ``.idx`` calls it.
+    param: tuple[int, int, int] | None = None
 
 
 def decode_message(msg: bytes, *, coords: bool = False) -> Decoded:
@@ -455,19 +538,49 @@ def decode_message(msg: bytes, *, coords: bool = False) -> Decoded:
         if ni in (None, 0, ec.CODES_MISSING_LONG) or nj in (None, 0):
             raise ValueError("only structured (Ni x Nj) grids are supported")
         shape = (ni, nj) if key("jPointsAreConsecutive") else (nj, ni)
-        vals = ec.codes_get_values(gid).astype(np.float32)
+        bitmap = bool(ec.codes_get(gid, "bitmapPresent"))
+        if bitmap:
+            # The default sentinel (9999) is a value a height field can
+            # really take; one no field here can is safer to mask by.
+            ec.codes_set(gid, "missingValue", _MISSING_SENTINEL)
+        vals = ec.codes_get_values(gid).astype(np.float64)
         if vals.size != ni * nj:
             raise ValueError(f"expected {ni * nj} values, got {vals.size}")
-        if ec.codes_get(gid, "bitmapPresent"):
-            vals[vals == ec.codes_get(gid, "missingValue")] = np.nan
-        e, d = key("binaryScaleFactor"), key("decimalScaleFactor")
+        if bitmap:
+            vals[vals == _MISSING_SENTINEL] = np.nan
+        packing = str(key("packingType", ""))
+        if packing.startswith("grid_ieee"):
+            step = 0.0  # stored as floats: no quantisation step
+        else:
+            e, d = key("binaryScaleFactor"), key("decimalScaleFactor")
+            step = float(2.0**e / 10.0**d)
+        valid = None
+        vd, vt = key("validityDate", None), key("validityTime", None)
+        if vd is not None and vt is not None:
+            vd, vt = int(vd), int(vt)
+            valid = (
+                f"{vd // 10000:04d}-{vd // 100 % 100:02d}-{vd % 100:02d}"
+                f"T{vt // 100:02d}:{vt % 100:02d}Z"
+            )
+        param = None
+        if all(
+            ec.codes_is_defined(gid, k)
+            for k in ("discipline", "parameterCategory", "parameterNumber")
+        ):
+            param = (
+                int(ec.codes_get(gid, "discipline")),
+                int(ec.codes_get(gid, "parameterCategory")),
+                int(ec.codes_get(gid, "parameterNumber")),
+            )
         out = Decoded(
-            values=vals,
+            values=vals.astype(np.float32),
             grid_key=str(ec.codes_get(gid, "md5GridSection")),
             shape=shape,
-            step=float(2.0**e / 10.0**d),
+            step=step,
             type_of_level=str(ec.codes_get(gid, "typeOfLevel")),
             level=float(ec.codes_get(gid, "level", ktype=float)),
+            valid=valid,
+            param=param,
         )
         if coords:
             out.lat = np.asarray(ec.codes_get_array(gid, "latitudes"), np.float64)
@@ -475,6 +588,33 @@ def decode_message(msg: bytes, *, coords: bool = False) -> Decoded:
         return out
     finally:
         ec.codes_release(gid)
+
+
+#: What eccodes reports for a bitmap's missing points while decoding:
+#: far outside any field this reads (heights, concentrations).
+_MISSING_SENTINEL = 1.0e30
+
+#: GRIB2 geopotential height: discipline 0 (meteorological), category 3
+#: (mass), number 5. The heights a column is placed by must be this,
+#: whatever the ``.idx`` label says.
+GEOPOTENTIAL_HEIGHT = (0, 3, 5)
+
+
+def check_height_param(rec: IdxRecord, dec: Decoded) -> None:
+    """Refuse a height record that is not geopotential height.
+
+    ``--height-var`` and ``--surface-height`` name records by label; a
+    label that names something else (a typo for another field, or a
+    centre's local table) would place every level by the wrong numbers
+    without a sound.
+    """
+    if dec.param is not None and dec.param != GEOPOTENTIAL_HEIGHT:
+        d, c, n = dec.param
+        raise ValueError(
+            f"record {rec.number} ({rec.label}) decodes as GRIB2 parameter "
+            f"{d}/{c}/{n}, not geopotential height (0/3/5); the levels are "
+            "placed by it, so it must be one"
+        )
 
 
 def check_level(rec: IdxRecord, dec: Decoded) -> None:
@@ -488,8 +628,11 @@ def check_level(rec: IdxRecord, dec: Decoded) -> None:
     want: tuple[str, float | None] | None = None
     if m := LEVEL_KINDS["hybrid"][0].match(rec.level):
         want = ("hybrid", float(m.group(1)))
-    elif LEVEL_KINDS["isobaric"][0].match(rec.level):
-        want = ("isobaric", None)
+    elif m := LEVEL_KINDS["isobaric"][0].match(rec.level):
+        # eccodes reports hPa levels as isobaricInhPa and sub-hPa ones
+        # (in Pa) as isobaricInPa.
+        hpa = float(m.group(1))
+        want = ("isobaric", hpa * 100 if dec.type_of_level == "isobaricInPa" else hpa)
     elif rec.level == "surface":
         want = ("surface", None)
     elif m := _ABOVE_GROUND_RE.match(rec.level):
@@ -560,9 +703,11 @@ def box_width_deg(box: dict[str, float]) -> float:
 def auto_box(lat: np.ndarray, lon: np.ndarray) -> dict[str, float]:
     """The source's extent rounded out to whole degrees.
 
-    Longitudes are read in (-180, 180]; a grid that spans 359 degrees or
-    more is the whole globe. A regional grid that crosses the
-    antimeridian is not detected; pass an extent for one.
+    Longitudes are read in [-180, 180). A grid whose longitudes leave no
+    gap wider than twice their typical spacing, the wrap included, is the
+    whole globe, however coarse (a 2.5-degree grid spans only 357.5). A
+    regional grid that crosses the antimeridian is not detected; pass an
+    extent for one.
     """
     finite = np.isfinite(lat) & np.isfinite(lon)
     la, lo = lat[finite], ((lon[finite] + 180.0) % 360.0) - 180.0
@@ -571,6 +716,11 @@ def auto_box(lat: np.ndarray, lon: np.ndarray) -> dict[str, float]:
     s = max(-90.0, math.floor(float(la.min())))
     n = min(90.0, math.ceil(float(la.max())))
     w, e = math.floor(float(lo.min())), math.ceil(float(lo.max()))
+    distinct = np.unique(np.round(lo, 6))
+    if distinct.size >= 3:
+        gaps = np.diff(np.concatenate([distinct, distinct[:1] + 360.0]))
+        if float(gaps.max()) <= 2.0 * float(np.median(gaps)):
+            w, e = -180.0, 180.0
     if e - w >= 359:
         w, e = -180.0, 180.0
     return {"n": float(n), "s": float(s), "w": float(w), "e": float(e)}
@@ -701,11 +851,44 @@ def interpolate_columns(
       given (held below its own height, interpolated up to the lowest
       level above it), else the lowest level's value held down.
     - A column with no usable level: NaN.
+
+    Works through the columns ``COLUMN_CHUNK`` at a time: its
+    intermediates are several ``(levels, columns)`` arrays, which at an
+    8192x4096 frame's raster would otherwise run to gigabytes.
     """
     values = np.asarray(values, np.float32)
     heights = np.asarray(heights, np.float32)
     if values.shape != heights.shape or values.ndim != 2:
         raise ValueError("values and heights must both be (levels, columns)")
+    n_cols = values.shape[1]
+    ns = None if near_surface is None else np.asarray(near_surface, np.float32)
+    out = np.empty((len(targets), n_cols), np.float32)
+    for c0 in range(0, n_cols, COLUMN_CHUNK):
+        c1 = min(n_cols, c0 + COLUMN_CHUNK)
+        out[:, c0:c1] = _interpolate_chunk(
+            values[:, c0:c1],
+            heights[:, c0:c1],
+            targets,
+            near_surface=None if ns is None else ns[c0:c1],
+            near_surface_m=near_surface_m,
+            first_column=c0,
+        )
+    return out
+
+
+#: Columns :func:`interpolate_columns` takes at a time.
+COLUMN_CHUNK = 262_144
+
+
+def _interpolate_chunk(
+    values: np.ndarray,
+    heights: np.ndarray,
+    targets: Sequence[float],
+    *,
+    near_surface: np.ndarray | None,
+    near_surface_m: float | None,
+    first_column: int = 0,
+) -> np.ndarray:
     usable = np.isfinite(values) & np.isfinite(heights) & (heights >= 0)
     z = np.where(usable, heights, np.nan)
 
@@ -718,7 +901,8 @@ def interpolate_columns(
         lv, col = np.argwhere(bad)[0]
         raise ValueError(
             f"model level heights do not rise with level index (level {lv} at "
-            f"column {col}: {z[lv, col]:.1f} m, not above {prev[lv, col]:.1f} m)"
+            f"column {first_column + col}: {z[lv, col]:.1f} m, not above "
+            f"{prev[lv, col]:.1f} m)"
         )
 
     n_levels, n_cols = values.shape
@@ -1194,6 +1378,8 @@ def frame_names(
 def _check_output_dir(out_dir: Path, ours: set[str]) -> None:
     if not out_dir.exists():
         return
+    if not out_dir.is_dir():
+        raise ValueError(f"--output-dir {out_dir} is a file, not a directory")
     foreign = sorted(
         p.name
         for p in out_dir.iterdir()
@@ -1222,47 +1408,88 @@ class _StepReader:
         self.decode = decode
         self.grid_key: str | None = None
         self.regridder: Any = None
+        #: Valid times of the field, height and near-surface records read.
+        self.valid: set[str] = set()
 
     def load(self, rec: IdxRecord, *, coords: bool = False) -> Decoded:
         dec = self.decode(self.by_offset[rec.offset], coords=coords)
         check_level(rec, dec)
         return dec
 
-    def column(self, rec: IdxRecord) -> tuple[np.ndarray, float]:
+    def column(
+        self, rec: IdxRecord, *, height: bool = False
+    ) -> tuple[np.ndarray, float]:
         """The record at the raster's columns, and its packing step."""
         dec = self.load(rec)
+        if height:
+            check_height_param(rec, dec)
         if dec.grid_key != self.grid_key:
             raise ValueError(f"{self.src}: {rec.label} is on a different grid")
+        if dec.valid is not None:
+            self.valid.add(dec.valid)
         return self.regridder.sample(dec.values), dec.step
 
 
-def build_volume_atlas(
-    opts: VolumeAtlasOptions,
-    *,
-    decode: Callable[..., Decoded] = decode_message,
-    fetch: Callable[..., list[bytes]] = fetch_messages,
-    inventory: Callable[..., list[IdxRecord]] = read_inventory,
-    regridder: Callable[..., Any] = NearestRegridder,
-) -> dict[str, Any]:
-    """Fetch, interpolate, pack and write one volume atlas + its sidecars.
+@dataclass(frozen=True)
+class CheckedOptions:
+    """What :func:`validate_options` derives from a run's options."""
 
-    Everything that can be refused without data is refused first: the
-    plan, the names, the heights, the scale and units rules, the box.
-    Returns a summary (outputs, sidecar paths, records and bytes read).
+    heights: list[float]
+    plan: AtlasPlan
+    box: dict[str, float] | None
+    names: list[list[str]]
+    color_scale: dict | None
+
+
+#: A worst-case box for the provisional layout's length: every
+#: coordinate written with as many digits as a float can carry.
+_LONGEST_BOX = {
+    "n": -89.12345678901234,
+    "s": -89.98765432109876,
+    "w": -179.1234567890123,
+    "e": -178.9876543210987,
+}
+
+
+def validate_options(opts: VolumeAtlasOptions) -> CheckedOptions:
+    """Every refusal a run can make without data, in one place.
+
+    The CLI, the API's request model and :func:`build_volume_atlas` all
+    call this, so the three refuse the same requests for the same
+    reasons, and a run refuses before it fetches a byte: the inputs and
+    the field, the heights, the scale and its units, the box, the plan,
+    the frame names, the sidecar paths, the layout's length (from a
+    provisional layout with the longest box a float can write) and the
+    colour scale.
     """
-    from zyra.visualization.luma_writer import build_color_scale, normalize_to_luma
+    from zyra.visualization.luma_writer import build_color_scale
 
-    if not opts.inputs:
+    if not opts.inputs or not all(str(x).strip() for x in opts.inputs):
         raise ValueError("--inputs needs at least one GRIB2 source, one per timestep")
+    if not str(opts.var or "").strip():
+        raise ValueError("--var is required: the field, as the .idx names it")
     heights = check_heights(opts.heights)
     vmin, vmax = float(opts.vmin), float(opts.vmax)
     if not (math.isfinite(vmin) and math.isfinite(vmax) and vmax > vmin):
         raise ValueError(f"--vmax must be finite and above --vmin (got {vmin}, {vmax})")
     if opts.extinction is not None and opts.extinction not in EXTINCTIONS:
         raise ValueError(f"--extinction must be one of {', '.join(EXTINCTIONS)}")
+    if opts.level_type is not None and opts.level_type not in LEVEL_KINDS:
+        raise ValueError(
+            f"--level-type must be one of {', '.join(LEVEL_KINDS)} (got {opts.level_type!r})"
+        )
     problem = extinction_problem(opts.extinction, vmin, vmax, opts.units)
     if problem:
         raise ValueError(problem)
+    if opts.extinction != "palette" and not str(opts.units or "").strip():
+        # The node refuses a mixing ratio; it can only do so if the
+        # units are written down, and a value volume's opacity is only
+        # right for an amount per volume of air.
+        raise ValueError(
+            "a volume whose opacity follows its value needs --units (an amount per "
+            "volume of air, e.g. 'ug m-3'); or pass --extinction palette if the "
+            "field is not an amount"
+        )
     factor = float(opts.scale_factor)
     if not math.isfinite(factor) or factor == 0:
         raise ValueError("--scale-factor must be finite and not zero")
@@ -1280,7 +1507,14 @@ def build_volume_atlas(
         w, e, s, n = (float(v) for v in opts.extent)
         box = {"n": n, "s": s, "w": w, "e": e}
         check_box(box)
-
+        if e < w:
+            logging.warning(
+                "volume-atlas: --extent west %g is east of east %g, so the box crosses "
+                "the antimeridian and is %g degrees wide; swap them if that is not meant",
+                w,
+                e,
+                box_width_deg(box),
+            )
     plan = plan_atlas(
         len(heights),
         frame=opts.frame,
@@ -1289,10 +1523,156 @@ def build_volume_atlas(
         grid=parse_grid(opts.grid),
     )
     names = frame_names(opts.inputs, opts.output_names, plan.frames_per_step)
+    if (
+        opts.color_scale_file
+        and Path(opts.color_scale_file).resolve() == Path(opts.layout_file).resolve()
+    ):
+        raise ValueError("--layout-file and --color-scale-file must be different files")
+    layout_json(
+        build_layout(
+            plan,
+            box or _LONGEST_BOX,
+            heights,
+            near_surface="field",
+            surface=(-12345.0, 12345.0),
+            default_exaggeration=ex,
+            extinction=opts.extinction,
+        )
+    )
+    color_scale = (
+        build_color_scale(opts.palette, vmin=vmin, vmax=vmax, units=opts.units)
+        if opts.color_scale_file
+        else None
+    )
+    return CheckedOptions(heights, plan, box, names, color_scale)
+
+
+def _write_png(img: np.ndarray, dest: Path) -> None:
+    from PIL import Image
+
+    Image.fromarray(img, mode="L").save(dest, format="PNG")
+
+
+def _require(module: str, why: str) -> None:
+    import importlib
+
+    try:
+        importlib.import_module(module)
+    except Exception as exc:  # RuntimeError when eccodes' library is missing
+        raise ValueError(
+            f"volume-atlas needs {module} {why} ({exc}); install the processing extra"
+        ) from exc
+
+
+#: A run warns when more than this share of the in-domain texels clip
+#: at ``vmax``: the top of the palette then stands for a range, not a
+#: value, across a visible part of the volume.
+CLIP_WARN_SHARE = 0.01
+
+#: A target height NaN in more than this share of the in-domain columns
+#: (above the model top there, or under every usable level) is refused:
+#: the level would be drawn as empty air it was never measured as.
+MAX_UNMEASURED_SHARE = 0.5
+
+
+def _fill_from_nearest(raster: np.ndarray) -> np.ndarray:
+    """NaN texels take the nearest finite texel's value.
+
+    For the surface tile: outside the source's domain the ground height
+    is unknown, and coding it 0 (the bottom of its range) would draw a
+    cliff down to the range's floor along the domain's edge.
+    """
+    missing = ~np.isfinite(raster)
+    if not missing.any() or missing.all():
+        return raster
+    from scipy.ndimage import distance_transform_edt
+
+    idx = distance_transform_edt(missing, return_distances=False, return_indices=True)
+    return raster[tuple(idx)]
+
+
+def _texel_km(box: dict[str, float], raster: tuple[int, int]) -> tuple[float, float]:
+    mid = math.radians((box["n"] + box["s"]) / 2)
+    km_per_deg = 111.32
+    return (
+        round(box_width_deg(box) * km_per_deg * math.cos(mid) / raster[0], 2),
+        round((box["n"] - box["s"]) * km_per_deg / raster[1], 2),
+    )
+
+
+def _valid_times_problem(times: Sequence[str]) -> str | None:
+    """Why the timesteps' valid times cannot be an animation, or None."""
+    from datetime import datetime
+
+    parsed = [datetime.strptime(t, "%Y-%m-%dT%H:%MZ") for t in times]
+    gaps = [(b - a).total_seconds() for a, b in zip(parsed, parsed[1:], strict=False)]
+    if any(g <= 0 for g in gaps):
+        return (
+            "the inputs' valid times do not rise in input order ("
+            + ", ".join(times)
+            + "); pass the inputs in time order"
+        )
+    if gaps and any(g != gaps[0] for g in gaps):
+        return (
+            "the inputs' valid times are unevenly spaced ("
+            + ", ".join(times)
+            + "); a volume plays at one rate, so each timestep must be one step on"
+        )
+    return None
+
+
+def build_volume_atlas(
+    opts: VolumeAtlasOptions,
+    *,
+    decode: Callable[..., Decoded] = decode_message,
+    fetch: Callable[..., list[bytes]] = fetch_messages,
+    inventory: Callable[..., list[IdxRecord]] = read_inventory,
+    regridder: Callable[..., Any] = NearestRegridder,
+    write_frame: Callable[[np.ndarray, Path], None] = _write_png,
+) -> dict[str, Any]:
+    """Fetch, interpolate, pack and write one volume atlas + its sidecars.
+
+    Everything that can be refused without data is refused first
+    (:func:`validate_options`), then everything that needs only the
+    inventories: every input's ``.idx`` is read and its records selected
+    before the first message is fetched. Returns a summary: outputs,
+    sidecar paths, records and bytes read, the timesteps' valid times,
+    the texel's size, how deep the lowest model level sits, and how much
+    of each level clipped at ``vmax``.
+    """
+    from zyra.visualization.luma_writer import normalize_to_luma
+
+    checked = validate_options(opts)
+    heights, plan, box, names = (
+        checked.heights,
+        checked.plan,
+        checked.box,
+        checked.names,
+    )
+    vmin, vmax = float(opts.vmin), float(opts.vmax)
+    factor = float(opts.scale_factor)
     out_dir = Path(opts.output_dir)
     _check_output_dir(out_dir, {n for step in names for n in step})
+    if decode is decode_message:
+        _require("eccodes", "to decode GRIB2")
+    if regridder is NearestRegridder:
+        _require("scipy.spatial", "to regrid")
+        _require("scipy.ndimage", "to fill the surface tile outside the domain")
+    if write_frame is _write_png:
+        _require("PIL", "to write the atlas frames")
 
-    from PIL import Image
+    selections = []
+    for src in opts.inputs:
+        selections.append(
+            select_records(
+                inventory(src, unsigned=opts.unsigned),
+                var=opts.var,
+                height_var=opts.height_var,
+                surface=opts.surface_height,
+                near_surface=opts.near_surface,
+                level_type=opts.level_type,
+            )
+        )
 
     rw, rh = plan.raster
     grid_key = None
@@ -1302,21 +1682,17 @@ def build_volume_atlas(
     near_differs = False
     near_used = False
     outputs: list[str] = []
+    valid_times: list[str] = []
     total_bytes = 0
     total_records = 0
+    above_vmax = np.zeros(len(heights), np.int64)
+    above_floor = 0
+    measured = np.zeros(len(heights), np.int64)
+    max_value = np.full(len(heights), -np.inf)
+    lowest_level_m: list[float] | None = None
     started = time.monotonic()
-    for step, src in enumerate(opts.inputs):
+    for step, (src, sel) in enumerate(zip(opts.inputs, selections, strict=True)):
         t0 = time.monotonic()
-        sel = select_records(
-            inventory(src, unsigned=opts.unsigned),
-            var=opts.var,
-            height_var=opts.height_var,
-            surface=opts.surface_height,
-            near_surface=opts.near_surface,
-            level_type=opts.level_type,
-        )
-        if step == 0 and len(sel.levels) < 2:
-            raise ValueError("the source has fewer than two levels")
         records = sel.records()
         msgs = fetch(src, records, unsigned=opts.unsigned)
         nbytes = sum(len(m) for m in msgs)
@@ -1324,6 +1700,7 @@ def build_volume_atlas(
         total_records += len(records)
         reader = _StepReader(src, records, msgs, decode)
         first = reader.load(sel.surface, coords=rg is None)
+        check_height_param(sel.surface, first)
         if rg is None:
             if box is None:
                 box = auto_box(first.lat, first.lon)
@@ -1364,7 +1741,7 @@ def build_volume_atlas(
         steps = []
         for k, (frec, hrec) in enumerate(zip(sel.field, sel.height, strict=True)):
             v, vstep = reader.column(frec)
-            hgt, _ = reader.column(hrec)
+            hgt, _ = reader.column(hrec, height=True)
             values[k] = v
             steps.append(vstep)
             z_agl[k] = geometric_height(hgt.astype(np.float64), rg.lat) - surface_geo
@@ -1374,9 +1751,21 @@ def build_volume_atlas(
             order = np.argsort(np.nanmedian(z_agl, axis=1))
         values, z_agl = values[order], z_agl[order]
         lowest_step = steps[int(order[0])]
+        with np.errstate(all="ignore"):
+            lowest_median = float(np.nanmedian(z_agl[0]))
+        if lowest_level_m is None:
+            with np.errstate(all="ignore"):
+                p50, p99 = np.nanpercentile(z_agl[0], [50, 99])
+            lowest_level_m = [round(float(p50), 1), round(float(p99), 1)]
 
         near = None
         if sel.near_surface is not None:
+            if sel.near_surface_m >= lowest_median:
+                raise ValueError(
+                    f"--near-surface {sel.near_surface.label} is {sel.near_surface_m:g} m "
+                    f"above ground, not below the lowest model level (typically "
+                    f"{lowest_median:.0f} m); it fills the column under that level"
+                )
             near, nstep = reader.column(sel.near_surface)
             near_used = True
             # A near-surface record that repeats the lowest level (HRRR's
@@ -1387,6 +1776,14 @@ def build_volume_atlas(
             diff = np.abs(near[both] - values[0][both])
             if diff.size and float(diff.max()) > tol:
                 near_differs = True
+        if len(reader.valid) > 1:
+            raise ValueError(
+                f"{src}: its records are valid at different times ("
+                + ", ".join(sorted(reader.valid))
+                + "); one input is one timestep"
+            )
+        if reader.valid:
+            valid_times.append(next(iter(reader.valid)))
 
         on_heights = interpolate_columns(
             values,
@@ -1395,25 +1792,40 @@ def build_volume_atlas(
             near_surface=near,
             near_surface_m=sel.near_surface_m,
         )
+        unmeasured = np.mean(~np.isfinite(on_heights), axis=1)
+        worst = int(np.argmax(unmeasured))
+        if unmeasured[worst] > MAX_UNMEASURED_SHARE:
+            raise ValueError(
+                f"{src}: the level at {heights[worst]:g} m has no value in "
+                f"{unmeasured[worst]:.0%} of the columns (above the model's top "
+                "there, or under no usable level); drop it from --heights"
+            )
         if factor != 1.0:
             on_heights = on_heights * np.float32(factor)
+        finite = np.isfinite(on_heights)
+        measured += finite.sum(axis=1)
+        with np.errstate(invalid="ignore"):
+            above_vmax += (on_heights > vmax).sum(axis=1)
+        level_max = np.where(finite, on_heights, -np.inf).max(axis=1)
+        max_value = np.maximum(max_value, level_max)
         level_codes = [
             normalize_to_luma(rg.to_raster(on_heights[i]), vmin=vmin, vmax=vmax)
             for i in range(len(heights))
         ]
+        above_floor += sum(int(np.count_nonzero(c)) for c in level_codes)
 
         if surface_codes is None:
             elev = rg.to_raster(surface_geo.astype(np.float32))
             surface_m = surface_range(elev)
             surface_codes = normalize_to_luma(
-                elev, vmin=surface_m[0], vmax=surface_m[1]
+                _fill_from_nearest(elev), vmin=surface_m[0], vmax=surface_m[1]
             )
 
         frames = pack_frames(plan, level_codes, surface_codes, step)
         out_dir.mkdir(parents=True, exist_ok=True)
         for img, name in zip(frames, names[step], strict=True):
             dest = out_dir / name
-            Image.fromarray(img, mode="L").save(dest, format="PNG")
+            write_frame(img, dest)
             outputs.append(str(dest))
         logging.info(
             "volume-atlas: step %d/%d %s: %d records, %.1f MB in %.1f s",
@@ -1425,14 +1837,41 @@ def build_volume_atlas(
             time.monotonic() - t0,
         )
 
-    near_surface = "field" if near_used and near_differs else "held"
+    if above_floor == 0:
+        raise ValueError(
+            "no texel of any level codes above the scale's floor: the field never "
+            f"rises above --vmin {vmin:g} in the box. Check --var, --scale-factor "
+            f"(the field's units against {opts.units or 'the scale'}) and --vmax"
+        )
+    if len(valid_times) == len(opts.inputs):
+        problem = _valid_times_problem(valid_times)
+        if problem:
+            raise ValueError(problem)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        clip_share = np.where(measured > 0, above_vmax / np.maximum(measured, 1), 0.0)
+    overall_clip = float(above_vmax.sum() / max(int(measured.sum()), 1))
+    if overall_clip > CLIP_WARN_SHARE:
+        worst = int(np.argmax(clip_share))
+        logging.warning(
+            "volume-atlas: %.1f%% of in-domain texels are above --vmax %g and clip to the "
+            "top of the palette (worst: %.1f%% at %g m, peak %.4g); the top colour then "
+            "stands for a range, not a value",
+            100 * overall_clip,
+            vmax,
+            100 * float(clip_share[worst]),
+            heights[worst],
+            float(max_value[worst]),
+        )
+
+    near_provenance = "field" if near_used and near_differs else "held"
     layout = build_layout(
         plan,
         box,
         heights,
-        near_surface=near_surface,
+        near_surface=near_provenance,
         surface=surface_m,
-        default_exaggeration=ex,
+        default_exaggeration=opts.default_exaggeration,
         extinction=opts.extinction,
     )
     text = layout_json(layout)
@@ -1440,9 +1879,10 @@ def build_volume_atlas(
     Path(opts.layout_file).write_text(text, encoding="utf-8")
 
     if opts.color_scale_file:
-        scale = build_color_scale(opts.palette, vmin=vmin, vmax=vmax, units=opts.units)
         Path(opts.color_scale_file).parent.mkdir(parents=True, exist_ok=True)
-        Path(opts.color_scale_file).write_text(json.dumps(scale), encoding="utf-8")
+        Path(opts.color_scale_file).write_text(
+            json.dumps(checked.color_scale), encoding="utf-8"
+        )
     else:
         logging.warning(
             "volume-atlas without --color-scale-file: the atlas carries values but "
@@ -1456,7 +1896,21 @@ def build_volume_atlas(
         "box": layout["box"],
         "frames_per_step": plan.frames_per_step,
         "levels": len(heights),
-        "near_surface": near_surface,
+        "near_surface": near_provenance,
+        "valid_times": valid_times or None,
+        "texel_km": list(_texel_km(box, plan.raster)),
+        "lowest_level_m": lowest_level_m,
+        "clipping": {
+            "share_above_vmax": round(overall_clip, 5),
+            "levels": [
+                {
+                    "heightM": h,
+                    "share_above_vmax": round(float(c), 5),
+                    "max": None if not math.isfinite(float(m)) else round(float(m), 4),
+                }
+                for h, c, m in zip(heights, clip_share, max_value, strict=True)
+            ],
+        },
         "records": total_records,
         "bytes_fetched": total_bytes,
         "seconds": round(time.monotonic() - started, 1),

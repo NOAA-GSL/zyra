@@ -50,14 +50,55 @@ Volume atlas (`volume-atlas`)
   model top, which is left transparent).
 - `--vmin`/`--vmax` are required and fixed, as for data-encoded frames. A
   volume whose opacity follows its value (`--extinction value`, the default)
-  must have a scale from 0 and an amount per volume of air; a mixing ratio
-  (`ug/kg`, `ppb`) is refused, as TerraViz's publish step would refuse it.
+  must have a scale from 0 and `--units` naming an amount per volume of air;
+  a mixing ratio (`ug/kg`, `ppb`) is refused, as TerraViz's publish step
+  would refuse it. `--extinction palette` (a field that is not an amount,
+  such as temperature) needs neither.
+- Values above `--vmax` clip to the top of the palette, which then stands
+  for a range rather than a value. The run reports the share of in-domain
+  texels above `--vmax`, per level and overall, and warns when it passes 1%.
+  Choose `--vmax` from more than one event: 335 ug m-3 in the example is the
+  99.9th percentile of one smoke event (7 June 2023), not an operational
+  ceiling.
+- Code 0 means four different things, and a reader cannot tell them apart:
+  a value at or below `--vmin` (no smoke), a texel outside the model's
+  domain, a height above the model's top, and a column with no usable level
+  there (an isobaric level under a mountain). All four draw as empty air. A
+  level with no value in more than half its columns is refused, so a target
+  height above the model's top is an error, not an empty tile; so is a run
+  in which no texel of any level codes above 0 (usually `--scale-factor` or
+  `--units` against the field's real units).
+- The column is sampled at `--heights` only. A layer thinner than the gap
+  between two target heights (a few hundred metres near the ground, 2 km
+  above 6 km with the defaults) can fall between them and come back fainter
+  or not at all, since the reader interpolates between tiles, not between
+  the model's levels.
+- Regridding is nearest-neighbour, not an average: a texel coarser than the
+  model's grid shows one source column, not the mean of those it covers.
+  The run reports the texel's size (`texel_km`) and how deep the lowest model
+  level sits (`lowest_level_m`, median and 99th percentile); below that
+  level the column holds its value, or takes `--near-surface` where that
+  record differs.
+- Each input's records must share one valid time, and the inputs' valid
+  times must rise evenly in input order (a volume plays at one rate). The
+  run's summary lists them as `valid_times`.
+- The surface tile is the model's ground height; outside the model's domain
+  it takes the nearest in-domain height, so the domain's edge has no cliff.
 - The box defaults to the source's extent rounded out to whole degrees; the
   dataset's bounding box must equal the layout's, so publish it from there.
 - The frames directory should hold nothing else: the publisher uploads
   every frame in it, sorted by name, so names must sort into time order.
+- `--frame 8192x4096` is written for producers that need it, but a TerraViz
+  node's transcode encodes only 4096x2048 today; use the default to publish.
 - Needs eccodes (GRIB2 decoding), scipy (regridding) and Pillow: the
-  `processing` and `visualization` extras.
+  `processing` and `visualization` extras. The eccodes Python bindings come
+  with `cfgrib`; they also need the ecCodes C library, from the system
+  (`libeccodes`) or from `pip install eccodeslib`. Each is checked before
+  anything is fetched.
+- Through the API (`POST /visualize`, tool `volume-atlas`) the request is
+  checked by the same rules as the CLI. A run takes up to half a minute a
+  forecast hour, so send `options: {"mode": "async"}` for more than a few
+  hours and follow the job.
 
 Example (HRRR smoke, two forecast hours):
 
@@ -73,6 +114,8 @@ zyra visualize volume-atlas \
 
 That run writes two 4096x2048 frames of a 4x4 grid (15 levels from the ground
 to 12 km plus the surface tile, each 1008x496 inside an 8 px gutter), after
-fetching about 146 MB a forecast hour. The 2D companion TerraViz shows beside
-the volume comes from the existing path (`process convert-format` of
-`COLMD:entire atmosphere`, `process reproject`, `heatmap --data-encoded`).
+fetching about 146 MB a forecast hour in 15 to 30 s (most of it the fetch).
+Each texel is about 6.5 km east-west by 7.2 km north-south, a little over
+twice HRRR's 3 km. The 2D companion TerraViz shows beside the volume comes
+from the existing path (`process convert-format` of `COLMD:entire atmosphere`,
+`process reproject`, `heatmap --data-encoded`).

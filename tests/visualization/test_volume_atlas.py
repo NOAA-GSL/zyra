@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
+import sys
 
 import numpy as np
 import pytest
@@ -104,6 +106,48 @@ def test_plan_interleaves_levels_and_leaves_room_for_the_header():
 def test_plan_refusals(levels, kwargs, message):
     with pytest.raises(ValueError, match=message):
         va.plan_atlas(levels, **kwargs)
+
+
+@pytest.mark.parametrize("frame", list(va.FRAME_SHAPES))
+def test_every_plan_fits_its_frame(frame):
+    """Every plan the planner returns, for every level count it accepts.
+
+    The rules a reader holds a layout to (``parseVolumeLayout``): pitches
+    on the 64-texel block grid, every tile inside the frame and clear of
+    the header strip, no two tiles in one slot, and the fewest frames a
+    step that fit, since each extra frame costs the client latency.
+    """
+    planned = 0
+    for levels in range(2, 70):
+        for fps in (None, 1, 2, 3, 4):
+            try:
+                plan = va.plan_atlas(levels, frame=frame, frames_per_step=fps)
+            except ValueError:
+                continue
+            planned += 1
+            width, height = plan.frame
+            cols, rows = plan.grid
+            f = plan.frames_per_step
+            assert plan.pitch[0] % va.TILE_PITCH_ALIGN == 0
+            assert plan.pitch[1] % va.TILE_PITCH_ALIGN == 0
+            assert plan.raster[0] > 0 and plan.raster[1] > 0
+            assert cols * plan.pitch[0] <= width
+            tiles_bottom = rows * plan.pitch[1]
+            if f > 1:
+                hx, hy = plan.header
+                assert tiles_bottom <= hy and hy + va.HEADER_BLOCK <= height
+                assert hx + va.HEADER_BITS * va.HEADER_BLOCK <= width
+            else:
+                assert plan.header is None and tiles_bottom <= height
+            slots = [*plan.level_slots, plan.surface_slot]
+            assert len(set(slots)) == len(slots), "two tiles share a slot"
+            assert all(0 <= fr < f and 0 <= s < cols * rows for fr, s in slots)
+            assert [fr for fr, _ in plan.level_slots] == [i % f for i in range(levels)]
+            if fps is None:
+                for fewer in range(1, f):
+                    with pytest.raises(ValueError):
+                        va.plan_atlas(levels, frame=frame, frames_per_step=fewer)
+    assert planned > 100
 
 
 def test_parse_grid():
@@ -313,6 +357,254 @@ def test_fetch_messages_slices_a_local_file_at_its_offsets(tmp_path):
         va.fetch_messages(str(grib), [stale])
 
 
+def test_fetch_messages_reads_the_last_record_by_its_declared_length(tmp_path):
+    a, b = _fake_grib2(b"aa"), _fake_grib2(b"bbbb")
+    grib = tmp_path / "x.grib2"
+    # Whatever follows the last message (a second file appended without
+    # its .idx, trailing junk) is not read as part of it.
+    grib.write_bytes(a + b + b"not a message" * 1000)
+    (tmp_path / "x.grib2.idx").write_text(
+        f"1:0:d=1:HGT:surface:anl:\n2:{len(a)}:d=1:TMP:surface:anl:\n"
+    )
+    recs = va.read_inventory(str(grib))
+    assert va.fetch_messages(str(grib), recs) == [a, b]
+
+
+def _ranged(blob):
+    """A stand-in for a backend's ``download_byteranges`` over ``blob``."""
+    seen = []
+
+    def download(url, *args, **kwargs):
+        ranges = args[-1]
+        seen.append((url, list(ranges), kwargs))
+        out = b""
+        for r in ranges:
+            lo, _, hi = r.removeprefix("bytes=").partition("-")
+            out += blob[int(lo) : int(hi) + 1 if hi else None]
+        return out
+
+    return download, seen
+
+
+def _three_messages():
+    a, b, c = _fake_grib2(b"one"), _fake_grib2(b"second"), _fake_grib2(b"last")
+    blob = a + b"\x00\x00" + b + c  # two bytes of padding after the first
+    recs = va.parse_idx(
+        [
+            "1:0:d=1:A:surface:anl:",
+            f"2:{len(a) + 2}:d=1:B:surface:anl:",
+            f"3:{len(a) + 2 + len(b)}:d=1:C:surface:anl:",
+        ]
+    )
+    return (a, b, c), blob, recs
+
+
+def test_remote_fetch_asks_for_exactly_the_selected_ranges(monkeypatch):
+    from zyra.connectors.backends import http as http_backend
+
+    (a, _, c), blob, recs = _three_messages()
+    download, seen = _ranged(blob)
+    monkeypatch.setattr(http_backend, "download_byteranges", download)
+    url = "https://example.test/m.grib2"
+    assert va.fetch_messages(url, [recs[2], recs[0]]) == [c, a]
+    # In file order, each bounded by the next record; the last open-ended.
+    assert seen == [
+        (url, [f"bytes=0-{recs[1].offset - 1}", f"bytes={recs[2].offset}-"], {})
+    ]
+
+
+def test_remote_fetch_from_s3_passes_unsigned(monkeypatch):
+    from zyra.connectors.backends import s3 as s3_backend
+
+    (a, b, _), blob, recs = _three_messages()
+    download, seen = _ranged(blob)
+    monkeypatch.setattr(s3_backend, "download_byteranges", download)
+    assert va.fetch_messages("s3://bucket/m.grib2", recs[:2], unsigned=True) == [a, b]
+    assert seen[0][2] == {"unsigned": True}
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (lambda got: got[:-1], "fetched"),  # short
+        (lambda got: got + b"x", "fetched"),  # long, every range bounded
+    ],
+)
+def test_remote_fetch_refuses_an_answer_of_the_wrong_length(
+    monkeypatch, answer, message
+):
+    from zyra.connectors.backends import http as http_backend
+
+    _, blob, recs = _three_messages()
+    download, _ = _ranged(blob)
+    monkeypatch.setattr(
+        http_backend,
+        "download_byteranges",
+        lambda url, ranges, **kw: answer(download(url, ranges)),
+    )
+    with pytest.raises(ValueError, match=message):
+        va.fetch_messages("https://example.test/m.grib2", recs[:2])
+
+
+def test_remote_fetch_failure_is_a_value_error(monkeypatch):
+    from zyra.connectors.backends import http as http_backend
+
+    def fail(url, ranges, **kw):
+        raise RuntimeError("503 Service Unavailable")
+
+    monkeypatch.setattr(http_backend, "download_byteranges", fail)
+    _, _, recs = _three_messages()
+    with pytest.raises(ValueError, match="could not fetch .*503"):
+        va.fetch_messages("https://example.test/m.grib2", recs[:1])
+
+
+def test_select_records_refuses_a_label_listed_twice():
+    dup = HRRR_IDX + "9:800:d=2023060715:MASSDEN:2 hybrid level:1 hour fcst:\n"
+    with pytest.raises(ValueError, match="lists MASSDEN:2 hybrid level twice"):
+        va.select_records(va.parse_idx(dup.splitlines()), var="MASSDEN")
+
+
+def test_select_records_refuses_any_selected_sub_message():
+    # A sub-message among the heights or the surface is as ambiguous as
+    # one among the field's records.
+    for line in ("2:100:", "6:500:"):  # a height, the surface
+        number, offset, _ = line.split(":")
+        idx = HRRR_IDX.replace(line, f"{number}.2:{offset}:", 1)
+        with pytest.raises(ValueError, match=f"record {number}.2 .* sub-message"):
+            va.select_records(va.parse_idx(idx.splitlines()), var="MASSDEN")
+
+
+def _dec(kind, level, param=None):
+    return va.Decoded(
+        values=np.zeros(1, np.float32),
+        grid_key="g",
+        shape=(1, 1),
+        step=0.0,
+        type_of_level=kind,
+        level=float(level),
+        param=param,
+    )
+
+
+def test_check_level_reads_isobaric_levels_in_hpa_and_pa():
+    rec = va.IdxRecord("1", 0, None, "HGT", "500 mb")
+    va.check_level(rec, _dec("isobaricInhPa", 500))
+    with pytest.raises(ValueError, match="decodes as isobaricInhPa 700"):
+        va.check_level(rec, _dec("isobaricInhPa", 700))
+    # eccodes reports levels under 1 hPa in Pa.
+    va.check_level(
+        va.IdxRecord("2", 0, None, "HGT", "0.4 mb"), _dec("isobaricInPa", 40)
+    )
+    with pytest.raises(ValueError, match="decodes as hybrid"):
+        va.check_level(rec, _dec("hybrid", 500))
+
+
+def test_check_height_param():
+    rec = va.IdxRecord("1", 0, None, "HGT", "1 hybrid level")
+    va.check_height_param(rec, _dec("hybrid", 1, va.GEOPOTENTIAL_HEIGHT))
+    va.check_height_param(rec, _dec("hybrid", 1, None))  # unknown: not refused
+    with pytest.raises(ValueError, match="0/3/6, not geopotential height"):
+        va.check_height_param(rec, _dec("hybrid", 1, (0, 3, 6)))
+
+
+def test_interpolation_is_the_same_in_chunks(monkeypatch):
+    rng = np.random.default_rng(7)
+    z = np.cumsum(rng.uniform(50, 500, (6, 1001)), axis=0).astype(np.float32)
+    v = rng.uniform(0, 100, (6, 1001)).astype(np.float32)
+    v[2, ::5] = np.nan  # unusable in some columns
+    near = rng.uniform(0, 100, 1001).astype(np.float32)
+    targets = [0.0, 10.0, 300.0, 900.0, 2000.0, 9000.0]
+    whole = va.interpolate_columns(v, z, targets, near_surface=near, near_surface_m=8)
+    monkeypatch.setattr(va, "COLUMN_CHUNK", 7)
+    chunked = va.interpolate_columns(v, z, targets, near_surface=near, near_surface_m=8)
+    assert np.array_equal(whole, chunked, equal_nan=True)
+
+
+# --- the options' checks, shared by the CLI, the API and the run ----------------
+
+
+def _opts(tmp_path, **over):
+    opts = va.VolumeAtlasOptions(
+        inputs=["a/m.f01.grib2"],
+        output_dir=str(tmp_path / "frames"),
+        layout_file=str(tmp_path / "layout.json"),
+        var="MASSDEN",
+        vmin=0.0,
+        vmax=335.0,
+        units="ug m-3",
+    )
+    for key, value in over.items():
+        setattr(opts, key, value)
+    return opts
+
+
+def test_validate_options_returns_what_a_run_needs(tmp_path):
+    checked = va.validate_options(
+        _opts(
+            tmp_path,
+            extent=[-134.0, -60.0, 21.0, 53.0],
+            color_scale_file=str(tmp_path / "scale.json"),
+        )
+    )
+    assert checked.box == {"n": 53.0, "s": 21.0, "w": -134.0, "e": -60.0}
+    assert checked.heights == list(va.DEFAULT_HEIGHTS_M)
+    assert checked.plan.frames_per_step == 1
+    assert checked.names == [["m.f01.png"]]
+    assert checked.color_scale["units"] == "ug m-3"
+    assert va.validate_options(_opts(tmp_path)).box is None  # read from the source
+
+
+def test_a_palette_volume_needs_no_units(tmp_path):
+    va.validate_options(
+        _opts(tmp_path, units=None, extinction="palette", vmin=250.0, vmax=320.0)
+    )
+
+
+@pytest.mark.parametrize(
+    ("over", "message"),
+    [
+        ({"inputs": []}, "--inputs"),
+        ({"inputs": [" "]}, "--inputs"),
+        ({"var": " "}, "--var is required"),
+        ({"vmax": math.inf}, "finite"),
+        ({"vmax": 0.0}, "above --vmin"),
+        ({"units": None}, "needs --units"),
+        ({"units": " "}, "needs --units"),
+        ({"units": "ug/kg"}, "mixing ratio"),
+        ({"scale_factor": 0.0}, "--scale-factor"),
+        ({"scale_factor": math.nan}, "--scale-factor"),
+        ({"default_exaggeration": 0.0}, "--default-exaggeration"),
+        ({"level_type": "sigma"}, "--level-type"),
+        ({"extinction": "fog"}, "--extinction"),
+        ({"extent": [1.0, 2.0]}, "exactly 4"),
+        ({"extent": [-60.0, -134.0, 53.0, 21.0]}, "south < north"),
+        ({"frame": "1920x1080"}, "--frame"),
+        ({"output_names": ["a.png", "b.png"]}, "names"),
+    ],
+)
+def test_validate_options_refusals(tmp_path, over, message):
+    with pytest.raises(ValueError, match=message):
+        va.validate_options(_opts(tmp_path, **over))
+
+
+def test_the_layout_and_the_colour_scale_must_be_different_files(tmp_path):
+    with pytest.raises(ValueError, match="different files"):
+        va.validate_options(
+            _opts(tmp_path, color_scale_file=str(tmp_path / "x" / ".." / "layout.json"))
+        )
+
+
+def test_an_extent_west_of_its_east_warns_it_crosses_the_antimeridian(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING):
+        va.validate_options(_opts(tmp_path, extent=[170.0, -170.0, -10.0, 10.0]))
+    assert "crosses the antimeridian and is 20 degrees wide" in caplog.text
+
+
+def test_require_names_the_missing_module():
+    with pytest.raises(ValueError, match="needs not_a_module_zz to test"):
+        va._require("not_a_module_zz", "to test")
+
+
 # --- the publish rules checked early ------------------------------------------
 
 
@@ -485,23 +777,37 @@ def test_regridder_picks_the_nearest_point_and_masks_outside_the_domain():
 
 # --- the whole run on a synthetic model ----------------------------------------
 
+SRCS = [
+    "https://example.test/m.t00z.f01.grib2",
+    "https://example.test/m.t00z.f02.grib2",
+]
+
 
 class _Model:
     """A 4-level model on a coarse lat-lon grid inside the box.
 
     Level k's geopotential is ``(k + 1) * 1000 + 50 * row`` metres over a
     surface at ``40 * col``, and its value ``(k + 1) * 10 + col``, so
-    every column has its own heights and values to get wrong.
+    every column has its own heights and values to get wrong. Frames are
+    kept in ``frames`` rather than written, so a run needs no Pillow.
     """
 
     LEVELS = 4
 
-    def __init__(self, near_offset: float | None = None) -> None:
+    def __init__(
+        self,
+        near_offset: float | None = None,
+        *,
+        near_m: int = 8,
+        valid: dict[str, str] | None = None,
+    ) -> None:
         self.lat = np.linspace(30.0, 40.0, 11)
         self.lon = np.linspace(-110.0, -90.0, 21)
         self.lat2, self.lon2 = np.meshgrid(self.lat, self.lon, indexing="ij")
         self.rows, self.cols = np.indices(self.lat2.shape)
         self.near_offset = near_offset
+        self.near_m = near_m
+        self.valid = valid or {}
         lines = []
         offset = 0
         self.payload = {}
@@ -516,26 +822,28 @@ class _Model:
         self.payload[offset] = ("HGT", "surface")
         offset += 100
         n += 1
-        lines.append(f"{n}:{offset}:d=1:MASSDEN:8 m above ground:anl:")
+        lines.append(f"{n}:{offset}:d=1:MASSDEN:{near_m} m above ground:anl:")
         self.payload[offset] = ("MASSDEN", "near")
         self.idx = va.parse_idx(lines)
         self.fetched = []
+        self.frames: dict[str, np.ndarray] = {}
 
     def inventory(self, src, *, unsigned=False):
         return self.idx
 
     def fetch(self, src, records, *, unsigned=False):
         self.fetched.append(src)
-        return [str(r.offset).encode() for r in records]
+        return [f"{src}|{r.offset}".encode() for r in records]
 
     def decode(self, msg, *, coords=False):
-        var, k = self.payload[int(msg)]
+        src, _, offset = msg.decode().rpartition("|")
+        var, k = self.payload[int(offset)]
         if k == "surface":
             vals, kind, level = 40.0 * self.cols, "surface", 0
         elif k == "near":
             base = 10.0 + self.cols
             vals = base + (self.near_offset or 0.0)
-            kind, level = "heightAboveGround", 8
+            kind, level = "heightAboveGround", self.near_m
         elif var == "HGT":
             vals, kind, level = (k + 1) * 1000.0 + 50.0 * self.rows, "hybrid", k + 1
         else:
@@ -547,10 +855,15 @@ class _Model:
             step=0.01,
             type_of_level=kind,
             level=float(level),
+            valid=self.valid.get(src),
+            param=va.GEOPOTENTIAL_HEIGHT if var == "HGT" else (0, 20, 0),
         )
         if coords:
             dec.lat, dec.lon = self.lat2.reshape(-1), self.lon2.reshape(-1)
         return dec
+
+    def write(self, img, dest):
+        self.frames[str(dest)] = img.copy()
 
     def expected(self, row, col, h):
         """The value at height ``h`` above ground in source column (row, col)."""
@@ -570,19 +883,18 @@ class _Model:
 
 def _run(tmp_path, model, **over):
     pytest.importorskip("scipy")
-    pytest.importorskip("PIL")
     opts = va.VolumeAtlasOptions(
-        inputs=[
-            "https://example.test/m.t00z.f01.grib2",
-            "https://example.test/m.t00z.f02.grib2",
-        ],
+        inputs=list(SRCS),
         output_dir=str(tmp_path / "frames"),
         layout_file=str(tmp_path / "layout.json"),
         color_scale_file=str(tmp_path / "scale.json"),
         var="MASSDEN",
         vmin=0.0,
         vmax=60.0,
-        heights=[0.0, 1500.0, 2500.0, 3500.0, 9000.0],
+        # 3500 m is above the model's top in about an eighth of the
+        # columns (east and south, where the ground is high and the
+        # levels low), which the round trip needs to see coded 0.
+        heights=[0.0, 1500.0, 2500.0, 3500.0],
         grid="4x4",
         extent=[-112.0, -88.0, 28.0, 42.0],
         units="ug m-3",
@@ -590,7 +902,11 @@ def _run(tmp_path, model, **over):
     for key, value in over.items():
         setattr(opts, key, value)
     summary = va.build_volume_atlas(
-        opts, decode=model.decode, fetch=model.fetch, inventory=model.inventory
+        opts,
+        decode=model.decode,
+        fetch=model.fetch,
+        inventory=model.inventory,
+        write_frame=model.write,
     )
     return opts, summary
 
@@ -604,8 +920,6 @@ def _tile(img, layout, at):
 
 
 def test_round_trip_within_one_code(tmp_path):
-    from PIL import Image
-
     model = _Model()
     opts, summary = _run(tmp_path, model)
     assert model.fetched == opts.inputs
@@ -617,12 +931,12 @@ def test_round_trip_within_one_code(tmp_path):
     assert layout["box"] == {"n": 42.0, "s": 28.0, "w": -112.0, "e": -88.0}
     assert layout["heightSource"] == "model-geopotential"
     assert layout["nearSurface"] == "held"  # no near-surface record given
-    img = np.asarray(Image.open(summary["outputs"][0]))
-    assert img.shape == (2048, 4096)
+    img = model.frames[summary["outputs"][0]]
+    assert img.shape == (2048, 4096) and img.dtype == np.uint8
 
     t = layout["tile"]
     # The source column each texel took, from the regridder the run used
-    # (its choice is tested on its own below); this test is about what
+    # (its choice is tested on its own above); this test is about what
     # happens to the column afterwards.
     rg = va.NearestRegridder(
         model.lat2, model.lon2, model.lat2.shape, layout["box"], t["width"], t["height"]
@@ -634,6 +948,7 @@ def test_round_trip_within_one_code(tmp_path):
     row, col = np.divmod(np.maximum(pick, 0), model.lat2.shape[1])
     half_step = 60.0 / 255 / 2
     sample = np.argwhere(inside)[::997]
+    above_top = 0
     for i, lv in enumerate(layout["levels"]):
         codes = _tile(img, layout, lv["at"])
         assert (codes[~inside] == 0).all(), "outside the model's domain is transparent"
@@ -641,20 +956,36 @@ def test_round_trip_within_one_code(tmp_path):
             want = model.expected(row[y, x], col[y, x], lv["heightM"])
             got = codes[y, x] / 255 * 60.0
             if math.isnan(want):
-                assert codes[y, x] == 0
+                above_top += 1
+                assert codes[y, x] == 0, "above the model's top is transparent"
             else:
                 assert abs(got - want) <= half_step + 1e-6, (i, y, x, got, want)
+    assert above_top > 0, "the sample should reach above the model's top"
 
     st = layout["surfaceTile"]
-    elev = (
-        _tile(img, layout, st["at"]).astype(float) / 255 * (st["vmax"] - st["vmin"])
-        + st["vmin"]
-    )
+    surf = _tile(img, layout, st["at"])
+    elev = surf.astype(float) / 255 * (st["vmax"] - st["vmin"]) + st["vmin"]
     y, x = sample[len(sample) // 2]
     assert abs(elev[y, x] - 40.0 * col[y, x]) <= (st["vmax"] - st["vmin"]) / 255
+    # Outside the domain the ground takes the nearest in-domain height,
+    # not the range's floor: east of the domain that is the high eastern
+    # edge, so no cliff down to 0 along it.
+    mid = np.flatnonzero(inside.any(axis=1))
+    y = mid[len(mid) // 2]
+    east = np.flatnonzero(inside[y])[-1]
+    assert surf[y, east] > 0
+    assert (surf[y, east + 1 :] == surf[y, east]).all()
+
     scale = json.loads((tmp_path / "scale.json").read_text())
     assert (scale["vmin"], scale["vmax"], scale["units"]) == (0.0, 60.0, "ug m-3")
     assert summary["records"] == 2 * 9
+    assert summary["valid_times"] is None  # the stand-in names no valid time
+    assert summary["clipping"]["share_above_vmax"] == 0
+    assert [lv["heightM"] for lv in summary["clipping"]["levels"]] == opts.heights
+    p50, p99 = summary["lowest_level_m"]
+    assert 0 < p50 <= p99 < 1600
+    # 24 x 14 degrees on a 1008 x 496 raster, at 35 N.
+    assert summary["texel_km"] == pytest.approx([2.17, 3.14], abs=0.01)
 
 
 def test_near_surface_record_that_repeats_the_lowest_level_is_held(tmp_path):
@@ -669,9 +1000,16 @@ def test_near_surface_record_that_differs_is_a_field(tmp_path):
     assert json.loads((tmp_path / "layout.json").read_text())["nearSurface"] == "field"
 
 
-def test_several_frames_a_step_carry_a_header_and_suffixed_names(tmp_path):
-    from PIL import Image
+def test_near_surface_record_above_the_lowest_level_is_refused(tmp_path):
+    # The lowest level sits 200 to 1500 m up; a "near-surface" record at
+    # 2000 m would fill the column under it from above it.
+    model = _Model(near_m=2000)
+    with pytest.raises(ValueError, match="not below the lowest model level"):
+        _run(tmp_path, model, near_surface="MASSDEN:2000 m above ground")
+    assert model.frames == {}
 
+
+def test_several_frames_a_step_carry_a_header_and_suffixed_names(tmp_path):
     model = _Model()
     _, summary = _run(tmp_path, model, frames_per_step=2)
     names = [p.rsplit("/", 1)[-1] for p in summary["outputs"]]
@@ -684,9 +1022,94 @@ def test_several_frames_a_step_carry_a_header_and_suffixed_names(tmp_path):
     layout = json.loads((tmp_path / "layout.json").read_text())
     hx, hy = layout["header"]["x"], layout["header"]["y"]
     for n, path in enumerate(summary["outputs"]):
-        img = np.asarray(Image.open(path))
+        img = model.frames[path]
         bits = [int(img[hy + 32, hx + b * 64 + 32] == 255) for b in range(24)]
         assert _decode_header(bits) == (n // 2, n % 2)
+
+
+def test_valid_times_are_reported_and_must_rise(tmp_path):
+    hours = ["2023-06-07T16:00Z", "2023-06-07T17:00Z"]
+    model = _Model(valid=dict(zip(SRCS, hours, strict=True)))
+    _, summary = _run(tmp_path, model)
+    assert summary["valid_times"] == hours
+    backwards = _Model(valid=dict(zip(SRCS, hours[::-1], strict=True)))
+    with pytest.raises(ValueError, match="do not rise in input order"):
+        _run(tmp_path / "backwards", backwards)
+
+
+def test_valid_times_must_be_evenly_spaced():
+    assert va._valid_times_problem(["2023-06-07T16:00Z", "2023-06-07T17:00Z"]) is None
+    problem = va._valid_times_problem(
+        ["2023-06-07T16:00Z", "2023-06-07T17:00Z", "2023-06-07T19:00Z"]
+    )
+    assert "unevenly spaced" in problem
+
+
+def test_records_of_one_input_valid_at_different_times_are_refused(tmp_path):
+    model = _Model(valid=dict.fromkeys(SRCS, "2023-06-07T16:00Z"))
+    real = model.decode
+
+    def stale_height(msg, *, coords=False):
+        dec = real(msg, coords=coords)
+        if dec.param == va.GEOPOTENTIAL_HEIGHT and dec.level == 2:
+            dec.valid = "2023-06-07T15:00Z"
+        return dec
+
+    model.decode = stale_height
+    with pytest.raises(ValueError, match="valid at different times"):
+        _run(tmp_path, model)
+    assert model.frames == {}
+
+
+@pytest.mark.parametrize(("kind", "level"), [("hybrid", 3.0), ("surface", 0.0)])
+def test_a_height_record_that_is_not_geopotential_height_is_refused(
+    tmp_path, kind, level
+):
+    model = _Model()
+    real = model.decode
+
+    def other_param(msg, *, coords=False):
+        dec = real(msg, coords=coords)
+        if (
+            dec.param == va.GEOPOTENTIAL_HEIGHT
+            and dec.type_of_level == kind
+            and dec.level == level
+        ):
+            dec.param = (0, 3, 6)
+        return dec
+
+    model.decode = other_param
+    with pytest.raises(ValueError, match="not geopotential height"):
+        _run(tmp_path, model)
+    assert model.frames == {}
+
+
+def test_a_level_above_the_model_top_in_most_columns_is_refused(tmp_path):
+    model = _Model()
+    with pytest.raises(ValueError, match="9000 m has no value in 100%"):
+        _run(tmp_path, model, heights=[0.0, 1500.0, 9000.0])
+    assert model.frames == {}
+
+
+def test_a_field_that_never_rises_above_vmin_is_refused(tmp_path):
+    # The field's units against the scale's, off by 1e9: every texel
+    # codes 0, and the volume would publish as empty air.
+    model = _Model()
+    with pytest.raises(ValueError, match="no texel of any level codes above"):
+        _run(tmp_path, model, scale_factor=1e-9)
+
+
+def test_clipping_is_reported_per_level_and_warned_above_one_percent(tmp_path, caplog):
+    model = _Model()
+    with caplog.at_level(logging.WARNING):
+        _, summary = _run(tmp_path, model, vmax=30.0)
+    clip = summary["clipping"]
+    assert clip["share_above_vmax"] > va.CLIP_WARN_SHARE
+    low, *_, high = clip["levels"]
+    # At the ground the field is 10..30, at 3500 m 30..60.
+    assert low["share_above_vmax"] == 0 and low["max"] == pytest.approx(30.0)
+    assert high["share_above_vmax"] > 0.5 and 30.0 < high["max"] <= 60.0
+    assert "clip to the top of the palette" in caplog.text
 
 
 def test_run_refuses_before_fetching(tmp_path):
@@ -695,10 +1118,47 @@ def test_run_refuses_before_fetching(tmp_path):
         _run(tmp_path, model, vmin=1.0)
     with pytest.raises(ValueError, match="mixing ratio"):
         _run(tmp_path, model, units="ug/kg")
+    with pytest.raises(ValueError, match="needs --units"):
+        _run(tmp_path, model, units=None)
     with pytest.raises(ValueError, match="--heights must rise"):
         _run(tmp_path, model, heights=[0.0, 0.0])
     with pytest.raises(ValueError, match="west east south north"):
         _run(tmp_path, model, extent=[1.0, 2.0])
+    assert model.fetched == []
+
+
+def test_every_inventory_is_selected_before_the_first_fetch(tmp_path):
+    model = _Model()
+    real = model.inventory
+
+    def second_lacks_the_field(src, *, unsigned=False):
+        recs = real(src)
+        return recs if src == SRCS[0] else [r for r in recs if r.var != "MASSDEN"]
+
+    model.inventory = second_lacks_the_field
+    with pytest.raises(ValueError, match="no MASSDEN records"):
+        _run(tmp_path, model)
+    assert model.fetched == []
+
+
+def test_a_missing_decoder_is_refused_before_fetching(tmp_path, monkeypatch):
+    # The default decoder needs eccodes; a run without it says so before
+    # it spends a fetch, not at the first decode.
+    monkeypatch.setitem(sys.modules, "eccodes", None)
+    model = _Model()
+    opts = va.VolumeAtlasOptions(
+        inputs=list(SRCS),
+        output_dir=str(tmp_path / "frames"),
+        layout_file=str(tmp_path / "layout.json"),
+        var="MASSDEN",
+        vmin=0.0,
+        vmax=60.0,
+        units="ug m-3",
+    )
+    with pytest.raises(ValueError, match="needs eccodes to decode GRIB2"):
+        va.build_volume_atlas(
+            opts, fetch=model.fetch, inventory=model.inventory, write_frame=model.write
+        )
     assert model.fetched == []
 
 
@@ -707,6 +1167,14 @@ def test_run_refuses_a_directory_holding_other_frames(tmp_path):
     (tmp_path / "frames" / "stale.png").write_bytes(b"x")
     model = _Model()
     with pytest.raises(ValueError, match="empty directory"):
+        _run(tmp_path, model)
+    assert model.fetched == []
+
+
+def test_run_refuses_an_output_dir_that_is_a_file(tmp_path):
+    (tmp_path / "frames").write_bytes(b"x")
+    model = _Model()
+    with pytest.raises(ValueError, match="is a file, not a directory"):
         _run(tmp_path, model)
     assert model.fetched == []
 
@@ -828,6 +1296,7 @@ def test_whole_run_on_a_local_grib2_with_its_idx(tmp_path):
         vmax=60.0,
         heights=[0.0, 1500.0, 2900.0],
         grid="4x4",
+        units="ug m-3",
     )
     summary = va.build_volume_atlas(opts)
     layout = json.loads((tmp_path / "layout.json").read_text())
@@ -835,6 +1304,42 @@ def test_whole_run_on_a_local_grib2_with_its_idx(tmp_path):
     assert layout["box"] == {"n": 40.0, "s": 30.0, "w": -110.0, "e": -90.0}
     assert summary["records"] == 7
     assert summary["bytes_fetched"] == grib.stat().st_size
+    # eccodes names the valid time the stand-in model leaves out.
+    assert len(summary["valid_times"]) == 1
+    from PIL import Image
+
+    with Image.open(summary["outputs"][0]) as img:
+        assert (img.mode, img.size) == ("L", (4096, 2048))
+
+
+def test_decode_message_masks_a_bitmap_and_reads_ieee_packing():
+    ec = _eccodes()
+    values = np.arange(11 * 21, dtype=float).reshape(11, 21) * 10.0
+    gid = ec.codes_new_from_message(
+        _message(
+            ec, category=3, number=5, type_of_level="hybrid", level=1, values=values
+        )
+    )
+    try:
+        # 9999 is eccodes' default missing value, and a height a field
+        # can really take; the decoder must not mask by it.
+        values[0, :3] = 9999.0
+        ec.codes_set(gid, "bitmapPresent", 1)
+        ec.codes_set(gid, "missingValue", -1.0)
+        flat = values.reshape(-1).copy()
+        flat[5] = -1.0
+        ec.codes_set_values(gid, flat)
+        masked = ec.codes_get_message(gid)
+        ec.codes_set(gid, "packingType", "grid_ieee")
+        ieee = ec.codes_get_message(gid)
+    finally:
+        ec.codes_release(gid)
+    dec = va.decode_message(masked)
+    assert np.isnan(dec.values[5]) and np.isfinite(np.delete(dec.values, 5)).all()
+    assert dec.values[0] == pytest.approx(9999.0, abs=dec.step)
+    assert dec.param == va.GEOPOTENTIAL_HEIGHT
+    assert dec.step > 0
+    assert va.decode_message(ieee).step == 0.0
 
 
 # --- the CLI ---------------------------------------------------------------------
@@ -929,25 +1434,103 @@ def test_cli_errors_exit_2(argv):
     assert ns.func(ns) == 2
 
 
+_CLI_BASE = [
+    "volume-atlas",
+    "--inputs",
+    "a.grib2",
+    "--output-dir",
+    "o",
+    "--layout-file",
+    "l.json",
+    "--var",
+    "MASSDEN",
+    "--vmin",
+    "0",
+    "--vmax",
+    "335",
+]
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ([], "needs --units"),
+        (["--units", "ug/kg"], "mixing ratio"),
+        (["--units", "ug m-3", "--heights", "100", "0"], "--heights must rise"),
+        (["--units", "ug m-3", "--scale-factor", "0"], "--scale-factor"),
+        (["--units", "ug m-3", "--color-scale-file", "l.json"], "different files"),
+    ],
+)
+def test_cli_errors_say_why(tmp_path, monkeypatch, caplog, extra, message):
+    monkeypatch.chdir(tmp_path)
+    ns = _parser().parse_args(_CLI_BASE + extra)
+    with caplog.at_level(logging.ERROR):
+        assert ns.func(ns) == 2
+    assert message in caplog.text
+
+
+def test_cli_os_errors_exit_2(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+
+    def unreadable(opts):
+        raise PermissionError(13, "Permission denied", "a.grib2")
+
+    monkeypatch.setattr(va, "build_volume_atlas", unreadable)
+    ns = _parser().parse_args(_CLI_BASE + ["--units", "ug m-3"])
+    with caplog.at_level(logging.ERROR):
+        assert ns.func(ns) == 2
+    assert "Permission denied" in caplog.text
+
+
+def test_cli_choices_match_the_core():
+    """The parser spells its choices out (no heavy import at registration);
+    they must still be the core's."""
+    sub = next(
+        a for a in _parser()._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    by_dest = {a.dest: a for a in sub.choices["volume-atlas"]._actions}
+    assert list(by_dest["frame"].choices) == list(va.FRAME_SHAPES)
+    assert list(by_dest["level_type"].choices) == list(va.LEVEL_KINDS)
+    assert list(by_dest["extinction"].choices) == list(va.EXTINCTIONS)
+    assert list(by_dest["frames_per_step"].choices) == list(
+        range(1, va.MAX_FRAMES_PER_STEP + 1)
+    )
+
+
 # --- the API model ------------------------------------------------------------------
 
 
-def test_api_model_parity():
-    from pydantic import ValidationError
+_API_BASE = {
+    "inputs": ["a", "b"],
+    "output_dir": "o",
+    "layout_file": "l.json",
+    "var": "MASSDEN",
+    "vmin": 0,
+    "vmax": 335,
+    "units": "ug m-3",
+}
 
+
+def test_api_model_accepts_what_the_core_accepts():
     from zyra.api.schemas.domain_args import VisualizeVolumeAtlasArgs, resolve_model
 
     assert resolve_model("visualize", "volume-atlas") is VisualizeVolumeAtlasArgs
-    ok = VisualizeVolumeAtlasArgs(
-        inputs=["a", "b"],
-        output_dir="o",
-        layout_file="l.json",
-        var="MASSDEN",
-        vmin=0,
-        vmax=335,
-    )
+    ok = VisualizeVolumeAtlasArgs(**_API_BASE)
     assert ok.inputs == ["a", "b"]
-    for bad in (
+    VisualizeVolumeAtlasArgs(
+        **{
+            **_API_BASE,
+            "units": None,
+            "extinction": "palette",
+            "vmin": 250,
+            "vmax": 320,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
         {"vmin": None},
         {"extent": [1, 2, 3]},
         {"grid": "four"},
@@ -958,17 +1541,34 @@ def test_api_model_parity():
         {"extinction": "fog"},
         {"vmin": 2},
         {"units": "ug/kg"},
+        {"units": None},
+        {"var": " "},
+        {"scale_factor": 0},
+        {"color_scale_file": "l.json"},
         {"output_names": ["one.png"]},
         {"default_exaggeration": 5000},
-    ):
-        args = {
-            "inputs": ["a", "b"],
-            "output_dir": "o",
-            "layout_file": "l.json",
-            "var": "MASSDEN",
-            "vmin": 0,
-            "vmax": 335,
-            **bad,
-        }
-        with pytest.raises(ValidationError):
-            VisualizeVolumeAtlasArgs(**args)
+    ],
+)
+def test_api_model_refuses_what_the_core_refuses(bad):
+    """Both refuse; where the refusal is the core's own, in its words.
+
+    A field the request model checks itself (a list's length, a
+    pattern) is refused there first, in the model's words; the rest
+    reach the core's ``validate_options``.
+    """
+    from pydantic import ValidationError
+
+    from zyra.api.schemas.domain_args import VisualizeVolumeAtlasArgs
+
+    args = {**_API_BASE, **bad}
+    with pytest.raises(ValidationError) as caught:
+        VisualizeVolumeAtlasArgs(**args)
+    try:
+        va.validate_options(va.VolumeAtlasOptions(**args))
+    except ValueError as exc:
+        if caught.value.errors()[0]["loc"] == ():
+            assert str(exc) in str(caught.value)
+    except TypeError:
+        pass  # a type the request model refuses before the core sees it
+    else:
+        pytest.fail(f"the core accepts {bad}, the API refuses it")

@@ -698,35 +698,40 @@ class VisualizeVolumeAtlasArgs(BaseModel):
     def _volume_rules(self):  # type: ignore[override]
         from zyra.visualization import volume_atlas as va
 
-        if self.level_type is not None and self.level_type not in va.LEVEL_KINDS:
-            raise ValueError(f"level_type must be one of {', '.join(va.LEVEL_KINDS)}")
-        if self.extinction is not None and self.extinction not in va.EXTINCTIONS:
-            raise ValueError(f"extinction must be one of {', '.join(va.EXTINCTIONS)}")
-        if self.heights is not None:
-            va.check_heights(self.heights)
-        if not self.vmax > self.vmin:
-            raise ValueError("vmax must be above vmin")
-        problem = va.extinction_problem(
-            self.extinction, self.vmin, self.vmax, self.units
+        # The core's own data-free checks, the ones the CLI and the run
+        # make (`validate_options`): the inputs, the scale and its units,
+        # the box, the plan, the frame names, the layout's length. The
+        # palette is fetched only when the run starts, so it is checked
+        # then.
+        defaults = va.VolumeAtlasOptions(
+            inputs=[], output_dir="", layout_file="", var="", vmin=0, vmax=1
         )
-        if problem:
-            raise ValueError(problem)
-        ex = self.default_exaggeration
-        if ex is not None and not 0 < ex <= va.MAX_DEFAULT_EXAGGERATION:
-            raise ValueError(
-                f"default_exaggeration must be above 0 and at most {va.MAX_DEFAULT_EXAGGERATION}"
+        va.validate_options(
+            va.VolumeAtlasOptions(
+                inputs=list(self.inputs),
+                output_dir=self.output_dir,
+                layout_file=self.layout_file,
+                var=self.var,
+                vmin=self.vmin,
+                vmax=self.vmax,
+                output_names=self.output_names,
+                color_scale_file=self.color_scale_file,
+                level_type=self.level_type,
+                heights=list(self.heights)
+                if self.heights is not None
+                else defaults.heights,
+                scale_factor=self.scale_factor
+                if self.scale_factor is not None
+                else defaults.scale_factor,
+                units=self.units,
+                extent=self.extent,
+                frame=self.frame or defaults.frame,
+                gutter=self.gutter if self.gutter is not None else defaults.gutter,
+                frames_per_step=self.frames_per_step,
+                grid=self.grid,
+                extinction=self.extinction,
+                default_exaggeration=self.default_exaggeration,
             )
-        # The planner holds the frame, gutter, grid and frames-per-step
-        # rules; planning here refuses an atlas that cannot be packed
-        # before a worker fetches anything.
-        va.plan_atlas(
-            len(self.heights)
-            if self.heights is not None
-            else len(va.DEFAULT_HEIGHTS_M),
-            frame=self.frame or va.DEFAULT_FRAME,
-            gutter=self.gutter if self.gutter is not None else va.MIN_TILE_GUTTER,
-            frames_per_step=self.frames_per_step,
-            grid=va.parse_grid(self.grid),
         )
         return self
 

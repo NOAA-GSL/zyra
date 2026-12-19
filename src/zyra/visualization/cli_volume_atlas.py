@@ -4,8 +4,8 @@
 Thin on purpose: the work, and every rule it enforces, lives in
 ``volume_atlas`` so the API and any caller share one implementation.
 This maps the namespace onto ``VolumeAtlasOptions`` and keeps the
-handlers' contract: input and validation errors are a logged message and
-exit code 2, not a traceback.
+handlers' contract: input, validation and file errors are a logged
+message and exit code 2, not a traceback.
 """
 
 from __future__ import annotations
@@ -21,7 +21,9 @@ def handle_volume_atlas(ns) -> int:
     """Handle ``visualize volume-atlas``."""
     try:
         return _handle_impl(ns)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
+        # OSError: an unreadable input, an unwritable output directory.
+        # Both are the caller's to fix, like a bad flag.
         logging.error(str(exc))
         return 2
 

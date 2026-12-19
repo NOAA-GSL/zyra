@@ -4419,7 +4419,7 @@
         "type": "float",
         "default": 1.0
       },
-      "--units": "Units of the scaled field, for the readout",
+      "--units": "Units of the scaled field, for the readout and the publish check; required unless --extinction palette (an amount per volume of air, e.g. 'ug m-3')",
       "--cmap-file": "Palette JSON (classified bands or continuous spec); path, '-', or an http(s)/s3 URL",
       "--extent": {
         "help": "The volume's box: west east south north (default: the source's extent rounded out to whole degrees). The dataset's bounding box must equal it",
@@ -6013,7 +6013,7 @@
         "type": "float",
         "default": 1.0
       },
-      "--units": "Units of the scaled field, for the readout",
+      "--units": "Units of the scaled field, for the readout and the publish check; required unless --extinction palette (an amount per volume of air, e.g. 'ug m-3')",
       "--cmap-file": "Palette JSON (classified bands or continuous spec); path, '-', or an http(s)/s3 URL",
       "--extent": {
         "help": "The volume's box: west east south north (default: the source's extent rounded out to whole degrees). The dataset's bounding box must equal it",
