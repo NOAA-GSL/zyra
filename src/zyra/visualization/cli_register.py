@@ -13,6 +13,7 @@ from .cli_interactive import handle_interactive
 from .cli_sos import register_sos_cli
 from .cli_timeseries import handle_timeseries
 from .cli_vector import handle_vector
+from .cli_volume_atlas import handle_volume_atlas
 
 # Figure-canvas defaults for `visualize heatmap`. Named because the
 # data-encoded path has to tell "the caller asked for this size" from
@@ -531,6 +532,190 @@ def register_cli(subparsers: Any) -> None:
         help="Shell-style trace of key steps and external commands",
     )
     p_cv.set_defaults(func=handle_compose_video)
+
+    # volume-atlas (TerraViz 3D volume: atlas frames + layout sidecar)
+    p_va = subparsers.add_parser(
+        "volume-atlas",
+        help=(
+            "Pack a model's 3D field (every level, on heights above ground) into "
+            "TerraViz volume atlas frames plus its layout sidecar"
+        ),
+    )
+    # action="extend" for the same reason heatmap's --inputs uses it: the
+    # pipeline runner emits `--inputs a b`, the Domain API `--inputs a
+    # --inputs b`, and plain nargs="+" keeps only the last of the latter.
+    p_va.add_argument(
+        "--inputs",
+        nargs="+",
+        action="extend",
+        help=(
+            "GRIB2 sources, one per timestep in time order: http(s)/s3 URLs "
+            "(fetched by byte range from their .idx) or local paths with a "
+            ".idx beside them"
+        ),
+    )
+    p_va.add_argument(
+        "--output-dir",
+        dest="output_dir",
+        help="Directory for the atlas frames (PNG); it should hold nothing else",
+    )
+    p_va.add_argument(
+        "--output-names",
+        dest="output_names",
+        nargs="+",
+        action="extend",
+        help=(
+            "Frame filenames, one per input, in order (default: the source stem "
+            "+ .png). With several frames a timestep, _f0, _f1, ... is added. "
+            "They must sort into time order"
+        ),
+    )
+    p_va.add_argument(
+        "--layout-file",
+        dest="layout_file",
+        help="Write the volume layout sidecar JSON (TerraViz volume_layout)",
+    )
+    p_va.add_argument(
+        "--color-scale-file",
+        dest="color_scale_file",
+        help="Write the palette + scale sidecar JSON (TerraViz volume_color_scale)",
+    )
+    p_va.add_argument(
+        "--var",
+        help="The field, as the .idx names it (e.g. MASSDEN)",
+    )
+    p_va.add_argument(
+        "--height-var",
+        dest="height_var",
+        default="HGT",
+        help="Geopotential height on the same levels, as the .idx names it (default: HGT)",
+    )
+    p_va.add_argument(
+        "--surface-height",
+        dest="surface_height",
+        default="HGT:surface",
+        help="The surface geopotential height record, VAR:LEVEL (default: HGT:surface)",
+    )
+    p_va.add_argument(
+        "--near-surface",
+        dest="near_surface",
+        help=(
+            "Optional near-surface record of the field, VAR:N m above ground "
+            "(e.g. 'MASSDEN:8 m above ground'), used below the lowest model level"
+        ),
+    )
+    p_va.add_argument(
+        "--level-type",
+        dest="level_type",
+        choices=["hybrid", "isobaric"],
+        help="Which model levels to use when the source has the field on both",
+    )
+    p_va.add_argument(
+        "--heights",
+        nargs="+",
+        type=float,
+        action="extend",
+        default=None,
+        help=(
+            "Target heights above ground, metres, rising (default: 0 100 250 500 "
+            "1000 1500 2000 2500 3000 4000 5000 6000 8000 10000 12000)"
+        ),
+    )
+    p_va.add_argument(
+        "--vmin",
+        type=float,
+        help="Fixed minimum of the scale (required; never autoscaled)",
+    )
+    p_va.add_argument(
+        "--vmax",
+        type=float,
+        help="Fixed maximum of the scale (required; never autoscaled)",
+    )
+    p_va.add_argument(
+        "--scale-factor",
+        dest="scale_factor",
+        type=float,
+        default=1.0,
+        help=(
+            "Multiply the field by this before scaling, to change its units "
+            "(e.g. 1e9 for kg m-3 to ug m-3); say the new units with --units"
+        ),
+    )
+    p_va.add_argument("--units", help="Units of the scaled field, for the readout")
+    p_va.add_argument(
+        "--cmap-file",
+        dest="cmap_file",
+        help=(
+            "Palette JSON (classified bands or continuous spec); path, '-', or "
+            "an http(s)/s3 URL"
+        ),
+    )
+    p_va.add_argument(
+        "--extent",
+        nargs="+",
+        type=float,
+        action="extend",
+        default=None,
+        help=(
+            "The volume's box: west east south north (default: the source's "
+            "extent rounded out to whole degrees). The dataset's bounding box "
+            "must equal it"
+        ),
+    )
+    p_va.add_argument(
+        "--frame",
+        choices=["4096x2048", "8192x4096"],
+        default="4096x2048",
+        help="Atlas frame size (default 4096x2048, what TerraViz encodes today)",
+    )
+    p_va.add_argument(
+        "--gutter",
+        type=int,
+        default=8,
+        help="Replicated edge texels around each tile (at least 8; default 8)",
+    )
+    p_va.add_argument(
+        "--frames-per-step",
+        dest="frames_per_step",
+        type=int,
+        choices=[1, 2, 3, 4],
+        help="Frames per timestep (default: the fewest that fit)",
+    )
+    p_va.add_argument(
+        "--grid",
+        help="Tile grid per frame, COLSxROWS (default: the smallest square up to 4x4)",
+    )
+    p_va.add_argument(
+        "--extinction",
+        choices=["value", "palette"],
+        help=(
+            "What makes a sample opaque: value (an amount per volume of air; "
+            "the default when omitted) or palette (any other field)"
+        ),
+    )
+    p_va.add_argument(
+        "--default-exaggeration",
+        dest="default_exaggeration",
+        type=float,
+        help="Vertical exaggeration a viewer starts at (0 < x <= 1000)",
+    )
+    p_va.add_argument(
+        "--unsigned",
+        action="store_true",
+        help="Anonymous access for public S3 buckets (s3:// inputs)",
+    )
+    p_va.add_argument(
+        "--verbose", action="store_true", help="Verbose logging for this command"
+    )
+    p_va.add_argument(
+        "--quiet", action="store_true", help="Quiet logging for this command"
+    )
+    p_va.add_argument(
+        "--trace",
+        action="store_true",
+        help="Shell-style trace of key steps and external commands",
+    )
+    p_va.set_defaults(func=handle_volume_atlas)
 
     # interactive
     p_int = subparsers.add_parser(
