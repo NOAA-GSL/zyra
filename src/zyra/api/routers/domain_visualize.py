@@ -23,6 +23,7 @@ from zyra.api.models.domain_api import (
     VisualizeInteractiveRun,
     VisualizeTimeSeriesRun,
     VisualizeVectorRun,
+    VisualizeVolumeAtlasRun,
 )
 from zyra.api.routers.cli import get_cli_matrix, run_cli_endpoint
 from zyra.api.schemas.domain_args import normalize_and_validate
@@ -43,6 +44,7 @@ VisualizeRequest = Annotated[
         VisualizeVectorRun,
         VisualizeComposeVideoRun,
         VisualizeInteractiveRun,
+        VisualizeVolumeAtlasRun,
     ],
     Body(discriminator="tool"),
 ]

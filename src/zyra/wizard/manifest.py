@@ -159,6 +159,11 @@ NOTEBOOK_HINTS: dict[str, dict[str, object]] = {
         "output_arg": "--output",
         "extras": ["visualization"],
     },
+    "visualize volume-atlas": {
+        "returns": "path",
+        "side_effects": ["--output-dir", "--layout-file", "--color-scale-file"],
+        "extras": ["processing", "visualization"],
+    },
     # render aliases
     "render heatmap": {
         "returns": "path",
@@ -194,6 +199,11 @@ NOTEBOOK_HINTS: dict[str, dict[str, object]] = {
         "returns": "path",
         "output_arg": "--output",
         "extras": ["visualization"],
+    },
+    "render volume-atlas": {
+        "returns": "path",
+        "side_effects": ["--output-dir", "--layout-file", "--color-scale-file"],
+        "extras": ["processing", "visualization"],
     },
     # decimate/disseminate/export
     "decimate local": {"returns": "path", "output_arg": "--path"},

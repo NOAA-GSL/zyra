@@ -1341,6 +1341,185 @@
       "visualization"
     ]
   },
+  "render volume-atlas": {
+    "description": "zyra render volume-atlas",
+    "doc": "",
+    "epilog": "",
+    "groups": [
+      {
+        "title": "options",
+        "options": [
+          "--help",
+          "--inputs",
+          "--output-dir",
+          "--output-names",
+          "--layout-file",
+          "--color-scale-file",
+          "--var",
+          "--height-var",
+          "--surface-height",
+          "--near-surface",
+          "--level-type",
+          "--heights",
+          "--vmin",
+          "--vmax",
+          "--scale-factor",
+          "--units",
+          "--cmap-file",
+          "--extent",
+          "--frame",
+          "--gutter",
+          "--frames-per-step",
+          "--grid",
+          "--extinction",
+          "--default-exaggeration",
+          "--unsigned",
+          "--verbose",
+          "--quiet",
+          "--trace"
+        ]
+      }
+    ],
+    "options": {
+      "--help": "show this help message and exit",
+      "--inputs": {
+        "help": "GRIB2 sources, one per timestep in time order: http(s)/s3 URLs (fetched by byte range from their .idx) or local paths with a .idx beside them",
+        "path_arg": true,
+        "type": "path"
+      },
+      "--output-dir": {
+        "help": "Directory for the atlas frames (PNG); it should hold nothing else",
+        "path_arg": true,
+        "type": "path"
+      },
+      "--output-names": {
+        "help": "Frame filenames, one per input, in order (default: the source stem + .png). With several frames a timestep, _f0, _f1, ... is added. They must sort into time order",
+        "path_arg": true,
+        "type": "path"
+      },
+      "--layout-file": "Write the volume layout sidecar JSON (TerraViz volume_layout)",
+      "--color-scale-file": "Write the palette + scale sidecar JSON (TerraViz volume_color_scale)",
+      "--var": "The field, as the .idx names it (e.g. MASSDEN)",
+      "--height-var": {
+        "help": "Geopotential height on the same levels, as the .idx names it (default: HGT)",
+        "type": "str",
+        "default": "HGT"
+      },
+      "--surface-height": {
+        "help": "The surface geopotential height record, VAR:LEVEL (default: HGT:surface)",
+        "type": "str",
+        "default": "HGT:surface"
+      },
+      "--near-surface": "Optional near-surface record of the field, VAR:N m above ground (e.g. 'MASSDEN:8 m above ground'), used below the lowest model level",
+      "--level-type": {
+        "help": "Which model levels to use when the source has the field on both",
+        "choices": [
+          "hybrid",
+          "isobaric"
+        ],
+        "type": "str"
+      },
+      "--heights": {
+        "help": "Target heights above ground, metres, rising (default: 0 100 250 500 1000 1500 2000 2500 3000 4000 5000 6000 8000 10000 12000)",
+        "type": "float"
+      },
+      "--vmin": {
+        "help": "Fixed minimum of the scale (required; never autoscaled)",
+        "type": "float"
+      },
+      "--vmax": {
+        "help": "Fixed maximum of the scale (required; never autoscaled)",
+        "type": "float"
+      },
+      "--scale-factor": {
+        "help": "Multiply the field by this before scaling, to change its units (e.g. 1e9 for kg m-3 to ug m-3); say the new units with --units",
+        "type": "float",
+        "default": 1.0
+      },
+      "--units": "Units of the scaled field, for the readout",
+      "--cmap-file": "Palette JSON (classified bands or continuous spec); path, '-', or an http(s)/s3 URL",
+      "--extent": {
+        "help": "The volume's box: west east south north (default: the source's extent rounded out to whole degrees). The dataset's bounding box must equal it",
+        "type": "float"
+      },
+      "--frame": {
+        "help": "Atlas frame size (default 4096x2048, what TerraViz encodes today)",
+        "choices": [
+          "4096x2048",
+          "8192x4096"
+        ],
+        "type": "str",
+        "default": "4096x2048"
+      },
+      "--gutter": {
+        "help": "Replicated edge texels around each tile (at least 8; default 8)",
+        "type": "int",
+        "default": 8
+      },
+      "--frames-per-step": {
+        "help": "Frames per timestep (default: the fewest that fit)",
+        "path_arg": true,
+        "choices": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "type": "path"
+      },
+      "--grid": "Tile grid per frame, COLSxROWS (default: the smallest square up to 4x4)",
+      "--extinction": {
+        "help": "What makes a sample opaque: value (an amount per volume of air; the default when omitted) or palette (any other field)",
+        "choices": [
+          "value",
+          "palette"
+        ],
+        "type": "str"
+      },
+      "--default-exaggeration": {
+        "help": "Vertical exaggeration a viewer starts at (0 < x <= 1000)",
+        "type": "float"
+      },
+      "--unsigned": {
+        "help": "Anonymous access for public S3 buckets (s3:// inputs)",
+        "type": "bool",
+        "default": false
+      },
+      "--verbose": {
+        "help": "Verbose logging for this command",
+        "type": "bool",
+        "default": false
+      },
+      "--quiet": {
+        "help": "Quiet logging for this command",
+        "type": "bool",
+        "default": false
+      },
+      "--trace": {
+        "help": "Shell-style trace of key steps and external commands",
+        "type": "bool",
+        "default": false
+      }
+    },
+    "positionals": [],
+    "domain": "render",
+    "args_schema": null,
+    "example_args": null,
+    "impl": {
+      "module": "zyra.visualization.cli_volume_atlas",
+      "callable": "handle_volume_atlas"
+    },
+    "returns": "path",
+    "extras": [
+      "processing",
+      "visualization"
+    ],
+    "side_effects": [
+      "--output-dir",
+      "--layout-file",
+      "--color-scale-file"
+    ]
+  },
   "visualize animate": {
     "description": "zyra visualize animate",
     "doc": "",
@@ -2857,6 +3036,214 @@
     "output_arg": "--output",
     "extras": [
       "visualization"
+    ]
+  },
+  "visualize volume-atlas": {
+    "description": "zyra visualize volume-atlas",
+    "doc": "",
+    "epilog": "",
+    "groups": [
+      {
+        "title": "options",
+        "options": [
+          "--help",
+          "--inputs",
+          "--output-dir",
+          "--output-names",
+          "--layout-file",
+          "--color-scale-file",
+          "--var",
+          "--height-var",
+          "--surface-height",
+          "--near-surface",
+          "--level-type",
+          "--heights",
+          "--vmin",
+          "--vmax",
+          "--scale-factor",
+          "--units",
+          "--cmap-file",
+          "--extent",
+          "--frame",
+          "--gutter",
+          "--frames-per-step",
+          "--grid",
+          "--extinction",
+          "--default-exaggeration",
+          "--unsigned",
+          "--verbose",
+          "--quiet",
+          "--trace"
+        ]
+      }
+    ],
+    "options": {
+      "--help": "show this help message and exit",
+      "--inputs": {
+        "help": "GRIB2 sources, one per timestep in time order: http(s)/s3 URLs (fetched by byte range from their .idx) or local paths with a .idx beside them",
+        "path_arg": true,
+        "type": "path"
+      },
+      "--output-dir": {
+        "help": "Directory for the atlas frames (PNG); it should hold nothing else",
+        "path_arg": true,
+        "type": "path"
+      },
+      "--output-names": {
+        "help": "Frame filenames, one per input, in order (default: the source stem + .png). With several frames a timestep, _f0, _f1, ... is added. They must sort into time order",
+        "path_arg": true,
+        "type": "path"
+      },
+      "--layout-file": "Write the volume layout sidecar JSON (TerraViz volume_layout)",
+      "--color-scale-file": "Write the palette + scale sidecar JSON (TerraViz volume_color_scale)",
+      "--var": "The field, as the .idx names it (e.g. MASSDEN)",
+      "--height-var": {
+        "help": "Geopotential height on the same levels, as the .idx names it (default: HGT)",
+        "type": "str",
+        "default": "HGT"
+      },
+      "--surface-height": {
+        "help": "The surface geopotential height record, VAR:LEVEL (default: HGT:surface)",
+        "type": "str",
+        "default": "HGT:surface"
+      },
+      "--near-surface": "Optional near-surface record of the field, VAR:N m above ground (e.g. 'MASSDEN:8 m above ground'), used below the lowest model level",
+      "--level-type": {
+        "help": "Which model levels to use when the source has the field on both",
+        "choices": [
+          "hybrid",
+          "isobaric"
+        ],
+        "type": "str"
+      },
+      "--heights": {
+        "help": "Target heights above ground, metres, rising (default: 0 100 250 500 1000 1500 2000 2500 3000 4000 5000 6000 8000 10000 12000)",
+        "type": "float"
+      },
+      "--vmin": {
+        "help": "Fixed minimum of the scale (required; never autoscaled)",
+        "type": "float"
+      },
+      "--vmax": {
+        "help": "Fixed maximum of the scale (required; never autoscaled)",
+        "type": "float"
+      },
+      "--scale-factor": {
+        "help": "Multiply the field by this before scaling, to change its units (e.g. 1e9 for kg m-3 to ug m-3); say the new units with --units",
+        "type": "float",
+        "default": 1.0
+      },
+      "--units": "Units of the scaled field, for the readout",
+      "--cmap-file": "Palette JSON (classified bands or continuous spec); path, '-', or an http(s)/s3 URL",
+      "--extent": {
+        "help": "The volume's box: west east south north (default: the source's extent rounded out to whole degrees). The dataset's bounding box must equal it",
+        "type": "float"
+      },
+      "--frame": {
+        "help": "Atlas frame size (default 4096x2048, what TerraViz encodes today)",
+        "choices": [
+          "4096x2048",
+          "8192x4096"
+        ],
+        "type": "str",
+        "default": "4096x2048"
+      },
+      "--gutter": {
+        "help": "Replicated edge texels around each tile (at least 8; default 8)",
+        "type": "int",
+        "default": 8
+      },
+      "--frames-per-step": {
+        "help": "Frames per timestep (default: the fewest that fit)",
+        "path_arg": true,
+        "choices": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "type": "path"
+      },
+      "--grid": "Tile grid per frame, COLSxROWS (default: the smallest square up to 4x4)",
+      "--extinction": {
+        "help": "What makes a sample opaque: value (an amount per volume of air; the default when omitted) or palette (any other field)",
+        "choices": [
+          "value",
+          "palette"
+        ],
+        "type": "str"
+      },
+      "--default-exaggeration": {
+        "help": "Vertical exaggeration a viewer starts at (0 < x <= 1000)",
+        "type": "float"
+      },
+      "--unsigned": {
+        "help": "Anonymous access for public S3 buckets (s3:// inputs)",
+        "type": "bool",
+        "default": false
+      },
+      "--verbose": {
+        "help": "Verbose logging for this command",
+        "type": "bool",
+        "default": false
+      },
+      "--quiet": {
+        "help": "Quiet logging for this command",
+        "type": "bool",
+        "default": false
+      },
+      "--trace": {
+        "help": "Shell-style trace of key steps and external commands",
+        "type": "bool",
+        "default": false
+      }
+    },
+    "positionals": [],
+    "domain": "visualize",
+    "args_schema": {
+      "required": [
+        "inputs",
+        "layout_file",
+        "output_dir",
+        "var",
+        "vmax",
+        "vmin"
+      ],
+      "optional": [
+        "cmap_file",
+        "color_scale_file",
+        "default_exaggeration",
+        "extent",
+        "extinction",
+        "frame",
+        "frames_per_step",
+        "grid",
+        "gutter",
+        "height_var",
+        "heights",
+        "level_type",
+        "near_surface",
+        "output_names",
+        "scale_factor",
+        "surface_height",
+        "units",
+        "unsigned"
+      ]
+    },
+    "example_args": null,
+    "impl": {
+      "module": "zyra.visualization.cli_volume_atlas",
+      "callable": "handle_volume_atlas"
+    },
+    "returns": "path",
+    "extras": [
+      "processing",
+      "visualization"
+    ],
+    "side_effects": [
+      "--output-dir",
+      "--layout-file",
+      "--color-scale-file"
     ]
   }
 }
