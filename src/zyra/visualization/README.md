@@ -53,7 +53,10 @@ Volume atlas (`volume-atlas`)
   must have a scale from 0 and `--units` naming an amount per volume of air;
   a mixing ratio (`ug/kg`, `ppb`) is refused, as TerraViz's publish step
   would refuse it. `--extinction palette` (a field that is not an amount,
-  such as temperature) needs neither.
+  such as temperature) needs neither; its opacity is the palette's alpha, so
+  without `--cmap-file` the plain ramp fades in from transparent at `--vmin`
+  to opaque at `--vmax` rather than drawing the box as a solid block. A
+  palette you give keeps its own alpha.
 - Values above `--vmax` clip to the top of the palette, which then stands
   for a range rather than a value. The run reports the share of in-domain
   texels above `--vmax`, per level and overall, and warns when it passes 1%.
@@ -83,16 +86,20 @@ Volume atlas (`volume-atlas`)
   The run reports the texel's size (`texel_km`) and how deep the lowest model
   level sits (`lowest_level_m`, median and 99th percentile); below that
   level the column holds its value, or takes `--near-surface` where that
-  record differs.
-- Each input's records must share one valid time, and the inputs' valid
-  times must rise evenly in input order (a volume plays at one rate). The
-  run's summary lists them as `valid_times`.
+  record differs. The near-surface record is used only in the columns whose
+  lowest usable level is above it (elsewhere the level is held down), and a
+  run in which it is above that level in every column is refused.
+- Each input's records, the surface height's included, must share one valid
+  time, and the inputs' valid times must rise evenly in input order (a
+  volume plays at one rate). The run's summary lists them as `valid_times`.
 - The surface tile is the model's ground height; outside the model's domain
   it takes the nearest in-domain height, so the domain's edge has no cliff.
 - The box defaults to the source's extent rounded out to whole degrees; the
   dataset's bounding box must equal the layout's, so publish it from there.
 - The frames directory should hold nothing else: the publisher uploads
-  every frame in it, sorted by name, so names must sort into time order.
+  every frame in it, sorted by name, so names must sort into time order. A
+  sidecar path that is also a frame's is refused (the sidecars are written
+  last and would replace that frame).
 - `--frame 8192x4096` is written for producers that need it, but a TerraViz
   node's transcode encodes only 4096x2048 today; use the default to publish.
 - Needs eccodes (GRIB2 decoding), scipy (regridding) and Pillow: the
@@ -103,7 +110,8 @@ Volume atlas (`volume-atlas`)
 - Through the API (`POST /visualize`, tool `volume-atlas`) the request is
   checked by the same rules as the CLI. A run takes up to half a minute a
   forecast hour, so send `options: {"mode": "async"}` for more than a few
-  hours and follow the job.
+  hours and follow the job. A successful job's results hold the frames'
+  zip and both sidecars.
 
 Example (HRRR smoke, two forecast hours):
 

@@ -592,7 +592,7 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
     if not rec:
         return
     rec["status"] = "running"
-    rec["updated_at"] = time.time()
+    rec["updated_at"] = started = time.time()
     res = run_cli(stage, command, args)
     rec["stdout"] = res.stdout
     rec["stderr"] = res.stderr
@@ -604,6 +604,10 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
         rec["output_file"] = out_file
     except Exception:
         rec["output_file"] = None
+    if res.exit_code == 0:
+        with contextlib.suppress(Exception):
+            if copy_sidecars(job_id, args, since=started):
+                write_manifest(job_id)
     rec["status"] = "succeeded" if res.exit_code == 0 else "failed"
     rec["updated_at"] = time.time()
     _cleanup_jobs()
@@ -687,6 +691,48 @@ def zip_output_dir(job_id: str, output_dir: str) -> str | None:
         return str(zip_path)
     except Exception:
         return None
+
+
+#: Arguments naming a file a command writes beside its main output, one
+#: that a reader needs to interpret it (``visualize volume-atlas``'s
+#: layout and colour scale, ``heatmap --data-encoded``'s colour scale).
+SIDECAR_ARG_KEYS = ("layout_file", "color_scale_file")
+
+
+def copy_sidecars(job_id: str, args: dict[str, Any], *, since: float) -> list[str]:
+    """Copy a successful job's sidecar files into its results dir.
+
+    A sidecar inside ``output_dir`` is already in that directory's zip and
+    is skipped. Only a file written during the job (modified at or after
+    ``since``, the job's start, less a second for coarse timestamps) is
+    copied, so a path argument cannot pull an unrelated file into the
+    downloadable results. Callers pass only jobs that exited 0. Returns
+    the copied paths.
+    """
+    out_dir = args.get("output_dir")
+    root = Path(out_dir).resolve() if isinstance(out_dir, str) and out_dir else None
+    copied: list[str] = []
+    for key in SIDECAR_ARG_KEYS:
+        value = args.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            src = Path(value)
+            if not src.is_file() or src.stat().st_mtime < since - 1.0:
+                continue
+            real = src.resolve()
+            if root is not None and root in real.parents:
+                continue
+            results_dir = _ensure_results_dir(job_id)
+            dest = results_dir / src.name
+            if dest.exists() and dest.resolve() != real:
+                dest = results_dir / f"{key}-{src.name}"
+            if real != dest.resolve():
+                shutil.copy2(src, dest)
+            copied.append(str(dest))
+        except Exception:
+            continue
+    return copied
 
 
 def _maybe_copy_output(args: dict[str, Any], res: RunResult, job_id: str) -> str | None:

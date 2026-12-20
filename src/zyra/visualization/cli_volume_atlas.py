@@ -10,11 +10,12 @@ message and exit code 2, not a traceback.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
 
-from zyra.utils.cli_helpers import configure_logging_from_env
+from zyra.utils.cli_helpers import configure_logging_from_env, sanitize_for_log
 
 
 def handle_volume_atlas(ns) -> int:
@@ -23,8 +24,10 @@ def handle_volume_atlas(ns) -> int:
         return _handle_impl(ns)
     except (ValueError, OSError) as exc:
         # OSError: an unreadable input, an unwritable output directory.
-        # Both are the caller's to fix, like a bad flag.
-        logging.error(str(exc))
+        # Both are the caller's to fix, like a bad flag. Sanitized: the
+        # message can quote a source URL, with its user name and password
+        # or a signed query.
+        logging.error(sanitize_for_log(str(exc)))
         return 2
 
 
@@ -43,6 +46,7 @@ def _handle_impl(ns) -> int:
         MIN_TILE_GUTTER,
         VolumeAtlasOptions,
         build_volume_atlas,
+        validate_options,
     )
 
     for flag in ("inputs", "output_dir", "layout_file", "var"):
@@ -52,12 +56,6 @@ def _handle_impl(ns) -> int:
         # Never autoscaled: the codes would mean something different in
         # every timestep, and in every level.
         raise ValueError("--vmin and --vmax are required")
-
-    palette = None
-    if getattr(ns, "cmap_file", None):
-        from zyra.visualization.cli_utils import load_palette_spec
-
-        palette = load_palette_spec(ns.cmap_file)
 
     def opt(name: str, default):
         # `is None`, not truthiness: an explicit 0 is a value the core
@@ -81,7 +79,6 @@ def _handle_impl(ns) -> int:
         heights=list(opt("heights", DEFAULT_HEIGHTS_M)),
         scale_factor=float(opt("scale_factor", 1.0)),
         units=getattr(ns, "units", None),
-        palette=palette,
         extent=getattr(ns, "extent", None),
         frame=opt("frame", DEFAULT_FRAME),
         gutter=int(opt("gutter", MIN_TILE_GUTTER)),
@@ -91,6 +88,13 @@ def _handle_impl(ns) -> int:
         default_exaggeration=getattr(ns, "default_exaggeration", None),
         unsigned=bool(getattr(ns, "unsigned", False)),
     )
+    # Every data-free refusal before the palette is read, since
+    # --cmap-file can be a URL: a bad request fetches nothing.
+    validate_options(opts)
+    if getattr(ns, "cmap_file", None):
+        from zyra.visualization.cli_utils import load_palette_spec
+
+        opts = dataclasses.replace(opts, palette=load_palette_spec(ns.cmap_file))
     summary = build_volume_atlas(opts)
     try:
         print(json.dumps(summary))

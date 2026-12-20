@@ -67,6 +67,8 @@ from typing import Any
 
 import numpy as np
 
+from zyra.utils.cli_helpers import sanitize_for_log
+
 # --- the wire contract (mirrors TerraViz's src/types/volume-layout.ts) -----
 
 #: Layout version this writes; TerraViz refuses any other.
@@ -848,8 +850,9 @@ def interpolate_columns(
     - Above the top usable level: NaN, never extrapolated (a target
       exactly at the top takes the top's value).
     - Below the lowest usable level: the near-surface value when one is
-      given (held below its own height, interpolated up to the lowest
-      level above it), else the lowest level's value held down.
+      given and is below that level in the column (held below its own
+      height, interpolated up to the lowest level above it), else the
+      lowest level's value held down.
     - A column with no usable level: NaN.
 
     Works through the columns ``COLUMN_CHUNK`` at a time: its
@@ -936,7 +939,9 @@ def _interpolate_chunk(
                 with np.errstate(invalid="ignore", divide="ignore"):
                     wn = (h - near_surface_m) / (z_hi - near_surface_m)
                     fill = ns + wn * (v_hi - ns)
-            fill = np.where(np.isfinite(ns), fill, v_hi)
+            # Only where the record is below the column's lowest usable
+            # level: above it, it would sit out of order in the column.
+            fill = np.where(np.isfinite(ns) & (near_surface_m < z_hi), fill, v_hi)
         else:
             fill = v_hi
         row = np.where(under, fill, row)
@@ -1408,7 +1413,7 @@ class _StepReader:
         self.decode = decode
         self.grid_key: str | None = None
         self.regridder: Any = None
-        #: Valid times of the field, height and near-surface records read.
+        #: Valid times of the surface, field, height and near-surface records read.
         self.valid: set[str] = set()
 
     def load(self, rec: IdxRecord, *, coords: bool = False) -> Decoded:
@@ -1572,6 +1577,21 @@ def validate_options(opts: VolumeAtlasOptions) -> CheckedOptions:
         and Path(opts.color_scale_file).resolve() == Path(opts.layout_file).resolve()
     ):
         raise ValueError("--layout-file and --color-scale-file must be different files")
+    # The sidecars are written after the frames, so one landing on a
+    # frame's path would replace that frame and the run would still
+    # report success.
+    frame_paths = {
+        (Path(opts.output_dir) / name).resolve() for step in names for name in step
+    }
+    for flag, path in (
+        ("--layout-file", opts.layout_file),
+        ("--color-scale-file", opts.color_scale_file),
+    ):
+        if path and Path(path).resolve() in frame_paths:
+            raise ValueError(
+                f"{flag} {path} is also the path of a frame; write the sidecars "
+                "outside the frames"
+            )
     layout_json(
         build_layout(
             plan,
@@ -1583,14 +1603,34 @@ def validate_options(opts: VolumeAtlasOptions) -> CheckedOptions:
             extinction=opts.extinction,
         )
     )
-    color_scale = (
-        volume_color_scale(
-            build_color_scale(opts.palette, vmin=vmin, vmax=vmax, units=opts.units)
-        )
-        if opts.color_scale_file
-        else None
-    )
+    color_scale = None
+    if opts.color_scale_file:
+        scale = build_color_scale(opts.palette, vmin=vmin, vmax=vmax, units=opts.units)
+        if opts.extinction == "palette" and opts.palette is None:
+            scale = fade_in_from_vmin(scale)
+        color_scale = volume_color_scale(scale)
     return CheckedOptions(heights, plan, box, names, color_scale)
+
+
+def fade_in_from_vmin(scale: dict) -> dict:
+    """The default ramp with alpha rising from 0 at ``vmin`` to 255 at ``vmax``.
+
+    A ``palette`` volume's opacity is its palette's alpha, and the plain
+    black-to-white ramp a run without ``--cmap-file`` gets is opaque at
+    every code: the box would draw as a solid block. So for that one case
+    the ramp fades in, and the low end is empty air, as the reader's
+    palette path expects. Code 0, no data, is transparent to the reader
+    whatever the palette (``dataMinLuma``). A palette the caller gives is
+    left as it is: its alpha is a drawing choice.
+    """
+    stops = [
+        {
+            "t": stop["t"],
+            "rgba": [*stop["rgba"][:3], int(round(255 * float(stop["t"])))],
+        }
+        for stop in scale["stops"]
+    ]
+    return {**scale, "stops": stops}
 
 
 def _write_png(img: np.ndarray, dest: Path) -> None:
@@ -1747,6 +1787,9 @@ def build_volume_atlas(
         reader = _StepReader(src, records, msgs, decode)
         first = reader.load(sel.surface, coords=rg is None)
         check_height_param(sel.surface, first)
+        # It places every level, so it must be the same timestep's too.
+        if first.valid is not None:
+            reader.valid.add(first.valid)
         if rg is None:
             if box is None:
                 box = auto_box(first.lat, first.lon)
@@ -1799,6 +1842,14 @@ def build_volume_atlas(
         lowest_step = steps[int(order[0])]
         with np.errstate(all="ignore"):
             lowest_median = float(np.nanmedian(z_agl[0]))
+        # Each column's lowest usable level (finite, not below ground),
+        # which is not always the level lowest on average: an isobaric
+        # level can be under a mountain, a model level locally lower.
+        usable = np.isfinite(values) & np.isfinite(z_agl) & (z_agl >= 0)
+        lowest_index = np.argmin(np.where(usable, z_agl, np.inf), axis=0)
+        cols = np.arange(values.shape[1])
+        lowest_z = np.where(usable.any(axis=0), z_agl[lowest_index, cols], np.nan)
+        lowest_value = values[lowest_index, cols]
         if lowest_level_m is None:
             with np.errstate(all="ignore"):
                 p50, p99 = np.nanpercentile(z_agl[0], [50, 99])
@@ -1806,20 +1857,27 @@ def build_volume_atlas(
 
         near = None
         if sel.near_surface is not None:
-            if sel.near_surface_m >= lowest_median:
+            # It fills a column under that column's lowest usable level,
+            # so it is used only where it is below that level; elsewhere
+            # the level is held down instead (`interpolate_columns`).
+            with np.errstate(invalid="ignore"):
+                below = sel.near_surface_m < lowest_z
+            if not below.any():
                 raise ValueError(
                     f"--near-surface {sel.near_surface.label} is {sel.near_surface_m:g} m "
-                    f"above ground, not below the lowest model level (typically "
-                    f"{lowest_median:.0f} m); it fills the column under that level"
+                    f"above ground, not below the lowest usable model level in any "
+                    f"column (typically {lowest_median:.0f} m); it fills the column "
+                    "under that level"
                 )
             near, nstep = reader.column(sel.near_surface)
+            near = np.where(below, near, np.nan).astype(np.float32)
             near_used = True
             # A near-surface record that repeats the lowest level (HRRR's
             # 8 m smoke is byte-identical to hybrid level 1) adds nothing:
             # the column is in effect held, and the layout says so.
             tol = max(nstep, lowest_step)
-            both = np.isfinite(near) & np.isfinite(values[0])
-            diff = np.abs(near[both] - values[0][both])
+            both = np.isfinite(near) & np.isfinite(lowest_value)
+            diff = np.abs(near[both] - lowest_value[both])
             if diff.size and float(diff.max()) > tol:
                 near_differs = True
         if len(reader.valid) > 1:
@@ -1879,7 +1937,7 @@ def build_volume_atlas(
             "volume-atlas: step %d/%d %s: %d records, %.1f MB in %.1f s",
             step + 1,
             len(opts.inputs),
-            src,
+            sanitize_for_log(src),
             len(records),
             nbytes / 1e6,
             time.monotonic() - t0,

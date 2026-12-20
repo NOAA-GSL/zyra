@@ -228,6 +228,24 @@ def test_interpolate_below_the_lowest_level_holds_or_uses_the_near_surface_field
     assert near[:, 0].tolist() == pytest.approx([4, 4, 7])
 
 
+def test_interpolate_uses_the_near_surface_field_only_below_the_lowest_level():
+    # Column 0's lowest level is 100 m up, column 1's 5 m: a 10 m record
+    # fills under column 0, and column 1 holds its lowest level down
+    # rather than taking a value from above that level.
+    values = np.array([[10.0, 10.0], [20.0, 20.0]])
+    heights = np.array([[100.0, 5.0], [300.0, 300.0]])
+    out = va.interpolate_columns(
+        values,
+        heights,
+        [0, 10],
+        near_surface=np.array([4.0, 4.0]),
+        near_surface_m=10.0,
+    )
+    assert out[:, 0].tolist() == pytest.approx([4, 4])
+    assert out[0, 1] == pytest.approx(10)
+    assert out[1, 1] == pytest.approx(10 + 5 / 295 * 10)
+
+
 def test_interpolate_skips_unusable_levels_and_leaves_empty_columns_nan():
     values = np.array([[10.0, np.nan], [np.nan, np.nan], [30.0, np.nan]])
     # A level below ground (an isobaric level under a mountain) is unusable.
@@ -592,6 +610,58 @@ def test_the_layout_and_the_colour_scale_must_be_different_files(tmp_path):
         va.validate_options(
             _opts(tmp_path, color_scale_file=str(tmp_path / "x" / ".." / "layout.json"))
         )
+
+
+@pytest.mark.parametrize("flag", ["layout_file", "color_scale_file"])
+def test_a_sidecar_on_a_frames_path_is_refused(tmp_path, flag):
+    # The sidecars are written after the frames: one on a frame's path
+    # would replace it and the run would still report success.
+    frame = tmp_path / "frames" / "x" / ".." / "m.f01.png"
+    over = {flag: str(frame)}
+    if flag == "color_scale_file":
+        over["layout_file"] = str(tmp_path / "layout.json")
+    with pytest.raises(ValueError, match="is also the path of a frame"):
+        va.validate_options(_opts(tmp_path, **over))
+
+
+def test_a_palette_volume_without_a_palette_fades_in_from_vmin(tmp_path):
+    # Its opacity is the palette's alpha, and the plain ramp is opaque at
+    # every code, which would draw the box as a solid block.
+    scale = tmp_path / "scale.json"
+    faded = va.validate_options(
+        _opts(
+            tmp_path,
+            units=None,
+            extinction="palette",
+            vmin=250.0,
+            vmax=320.0,
+            color_scale_file=str(scale),
+        )
+    ).color_scale["stops"]
+    assert faded[0]["rgba"][3] == 0 and faded[-1]["rgba"][3] == 255
+    assert all(s["rgba"][3] == round(255 * s["t"]) for s in faded)
+    # A value volume's ramp is left opaque (its opacity is its value).
+    value = va.validate_options(_opts(tmp_path, color_scale_file=str(scale)))
+    assert {s["rgba"][3] for s in value.color_scale["stops"]} == {255}
+
+
+def test_a_palette_the_caller_gives_keeps_its_alpha(tmp_path):
+    pytest.importorskip("matplotlib")
+    from zyra.visualization.luma_writer import build_color_scale
+
+    spec = {"type": "continuous", "base": "YlOrBr"}
+    checked = va.validate_options(
+        _opts(
+            tmp_path,
+            units=None,
+            extinction="palette",
+            palette=spec,
+            color_scale_file=str(tmp_path / "scale.json"),
+        )
+    )
+    # Its alpha is a drawing choice, taken as the palette gives it.
+    own = build_color_scale(spec, vmin=0.0, vmax=335.0)["stops"]
+    assert checked.color_scale["stops"] == own
 
 
 def test_an_extent_west_of_its_east_warns_it_crosses_the_antimeridian(tmp_path, caplog):
@@ -1010,9 +1080,45 @@ def test_near_surface_record_above_the_lowest_level_is_refused(tmp_path):
     # The lowest level sits 200 to 1500 m up; a "near-surface" record at
     # 2000 m would fill the column under it from above it.
     model = _Model(near_m=2000)
-    with pytest.raises(ValueError, match="not below the lowest model level"):
+    with pytest.raises(ValueError, match="not below the lowest usable model level"):
         _run(tmp_path, model, near_surface="MASSDEN:2000 m above ground")
     assert model.frames == {}
+
+
+def test_near_surface_record_is_used_only_where_the_lowest_level_is_above_it(
+    tmp_path,
+):
+    # The lowest level sits 200 to 1500 m up, about 850 m in the middle. A
+    # record at 900 m fills the columns whose lowest level is higher and
+    # is left out where it is lower (that level is held down), rather
+    # than refusing the run or sitting out of order in those columns.
+    model = _Model(near_offset=-5.0, near_m=900)
+    _, summary = _run(tmp_path, model, near_surface="MASSDEN:900 m above ground")
+    layout = json.loads((tmp_path / "layout.json").read_text())
+    assert layout["nearSurface"] == "field"
+    t = layout["tile"]
+    rg = va.NearestRegridder(
+        model.lat2, model.lon2, model.lat2.shape, layout["box"], t["width"], t["height"]
+    )
+    pick = np.full(t["width"] * t["height"], -1)
+    pick[rg.valid] = rg.index
+    pick = pick.reshape(t["height"], t["width"])
+    ground = next(lv for lv in layout["levels"] if lv["heightM"] == 0.0)
+    codes = _tile(model.frames[summary["outputs"][0]], layout, ground["at"])
+    half_step = 60.0 / 254 / 2
+    seen = set()
+    for y, x in np.argwhere(pick >= 0)[::499]:
+        row, col = divmod(int(pick[y, x]), model.lat2.shape[1])
+        lat = model.lat2[row, col]
+        lowest = va.geometric_height(1000.0 + 50.0 * row, lat) - va.geometric_height(
+            40.0 * col, lat
+        )
+        filled = lowest > 900
+        seen.add(filled)
+        want = (5.0 if filled else 10.0) + col
+        got = (float(codes[y, x]) - va.DATA_MIN_LUMA) / (255 - va.DATA_MIN_LUMA) * 60.0
+        assert abs(got - want) <= half_step + 1e-6, (y, x, filled, got, want)
+    assert seen == {True, False}, "the sample should see both kinds of column"
 
 
 def test_several_frames_a_step_carry_a_header_and_suffixed_names(tmp_path):
@@ -1062,6 +1168,23 @@ def test_records_of_one_input_valid_at_different_times_are_refused(tmp_path):
         return dec
 
     model.decode = stale_height
+    with pytest.raises(ValueError, match="valid at different times"):
+        _run(tmp_path, model)
+    assert model.frames == {}
+
+
+def test_a_surface_record_valid_at_another_time_is_refused(tmp_path):
+    # The surface places every level, so it is held to the same timestep.
+    model = _Model(valid=dict.fromkeys(SRCS, "2023-06-07T16:00Z"))
+    real = model.decode
+
+    def stale_surface(msg, *, coords=False):
+        dec = real(msg, coords=coords)
+        if dec.type_of_level == "surface":
+            dec.valid = "2023-06-07T15:00Z"
+        return dec
+
+    model.decode = stale_surface
     with pytest.raises(ValueError, match="valid at different times"):
         _run(tmp_path, model)
     assert model.frames == {}
@@ -1486,6 +1609,54 @@ def test_cli_os_errors_exit_2(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.ERROR):
         assert ns.func(ns) == 2
     assert "Permission denied" in caplog.text
+
+
+def test_cli_errors_are_sanitized(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+
+    def unreachable(opts):
+        raise ValueError(
+            "could not read https://user:hunter2@example.org/m.grib2?sig=abc123"
+        )
+
+    monkeypatch.setattr(va, "build_volume_atlas", unreachable)
+    ns = _parser().parse_args(_CLI_BASE + ["--units", "ug m-3"])
+    with caplog.at_level(logging.ERROR):
+        assert ns.func(ns) == 2
+    assert "could not read" in caplog.text
+    assert "hunter2" not in caplog.text and "abc123" not in caplog.text
+
+
+def test_cli_refuses_before_fetching_the_palette(tmp_path, monkeypatch, caplog):
+    import zyra.visualization.cli_utils as cu
+
+    monkeypatch.chdir(tmp_path)
+    fetched = []
+    monkeypatch.setattr(cu, "load_palette_spec", lambda src: fetched.append(src))
+    ns = _parser().parse_args(
+        _CLI_BASE + ["--cmap-file", "https://example.org/smoke.json"]
+    )
+    with caplog.at_level(logging.ERROR):
+        assert ns.func(ns) == 2
+    assert "needs --units" in caplog.text
+    assert fetched == []
+
+
+def test_cli_passes_the_palette_to_the_run(tmp_path, monkeypatch):
+    import zyra.visualization.cli_utils as cu
+
+    monkeypatch.chdir(tmp_path)
+    spec = {"type": "continuous", "base": "YlOrBr"}
+    monkeypatch.setattr(cu, "load_palette_spec", lambda src: spec)
+    seen = []
+    monkeypatch.setattr(
+        va, "build_volume_atlas", lambda opts: seen.append(opts) or {"outputs": []}
+    )
+    ns = _parser().parse_args(
+        _CLI_BASE + ["--units", "ug m-3", "--cmap-file", "smoke.json"]
+    )
+    assert ns.func(ns) == 0
+    assert seen[0].palette == spec
 
 
 def test_cli_choices_match_the_core():
