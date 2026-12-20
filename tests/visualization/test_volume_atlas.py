@@ -946,18 +946,23 @@ def test_round_trip_within_one_code(tmp_path):
     pick = pick.reshape(t["height"], t["width"])
     inside = pick >= 0
     row, col = np.divmod(np.maximum(pick, 0), model.lat2.shape[1])
-    half_step = 60.0 / 255 / 2
+    half_step = 60.0 / 254 / 2
     sample = np.argwhere(inside)[::997]
     above_top = 0
     for i, lv in enumerate(layout["levels"]):
         codes = _tile(img, layout, lv["at"])
-        assert (codes[~inside] == 0).all(), "outside the model's domain is transparent"
+        assert (codes[~inside] == 0).all(), "outside the model's domain is no data"
+        assert (codes[inside] >= va.DATA_MIN_LUMA).any()
         for y, x in sample:
             want = model.expected(row[y, x], col[y, x], lv["heightM"])
-            got = codes[y, x] / 255 * 60.0
+            got = (
+                (float(codes[y, x]) - va.DATA_MIN_LUMA)
+                / (255 - va.DATA_MIN_LUMA)
+                * 60.0
+            )
             if math.isnan(want):
                 above_top += 1
-                assert codes[y, x] == 0, "above the model's top is transparent"
+                assert codes[y, x] == 0, "above the model's top is no data"
             else:
                 assert abs(got - want) <= half_step + 1e-6, (i, y, x, got, want)
     assert above_top > 0, "the sample should reach above the model's top"
@@ -978,6 +983,7 @@ def test_round_trip_within_one_code(tmp_path):
 
     scale = json.loads((tmp_path / "scale.json").read_text())
     assert (scale["vmin"], scale["vmax"], scale["units"]) == (0.0, 60.0, "ug m-3")
+    assert scale["dataMinLuma"] == va.DATA_MIN_LUMA and "transparentRange" not in scale
     assert summary["records"] == 2 * 9
     assert summary["valid_times"] is None  # the stand-in names no valid time
     assert summary["clipping"]["share_above_vmax"] == 0
@@ -1572,3 +1578,24 @@ def test_api_model_refuses_what_the_core_refuses(bad):
         pass  # a type the request model refuses before the core sees it
     else:
         pytest.fail(f"the core accepts {bad}, the API refuses it")
+
+
+def test_encode_level_reserves_code_0_for_no_data():
+    vals = np.array([[np.nan, 0.0, 30.0], [60.0, 90.0, -5.0]])
+    codes = va.encode_level(vals, vmin=0.0, vmax=60.0)
+    assert codes.dtype == np.uint8
+    # No data, vmin, the middle, vmax, clamped above, clamped below.
+    assert codes.tolist() == [[0, 1, 128], [255, 255, 1]]
+    # The reader's inverse: vmin + (c - dataMinLuma) / (255 - dataMinLuma) * span.
+    back = (codes[0, 2] - va.DATA_MIN_LUMA) / (255 - va.DATA_MIN_LUMA) * 60.0
+    assert abs(back - 30.0) <= 60.0 / 254 / 2
+    with pytest.raises(ValueError, match="2-D"):
+        va.encode_level(np.zeros(3), vmin=0.0, vmax=1.0)
+
+
+def test_volume_color_scale_declares_the_no_data_code():
+    scale = {"stops": [], "vmin": 0.0, "vmax": 1.0, "transparentRange": 0.046875}
+    out = va.volume_color_scale(scale)
+    # The reader refuses a transparentRange that disagrees with dataMinLuma.
+    assert out == {"stops": [], "vmin": 0.0, "vmax": 1.0, "dataMinLuma": 1}
+    assert "transparentRange" in scale  # the caller's dict is left alone

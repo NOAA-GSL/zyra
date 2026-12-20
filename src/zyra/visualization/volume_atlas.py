@@ -40,7 +40,7 @@ Design notes worth keeping:
   only: the same answer as interpolating the whole model grid first, at
   a fraction of the memory.
 - **No extrapolation.** Above the model top a column is NaN, which
-  encodes as 0, the transparent code. Below the lowest model level the
+  encodes as 0, the no-data code. Below the lowest model level the
   column is completed from the near-surface record when one is given,
   else by holding the lowest level down; the layout's ``nearSurface``
   says which actually happened (a near-surface record that repeats the
@@ -1451,6 +1451,50 @@ _LONGEST_BOX = {
 }
 
 
+#: The code a level writes where nothing was measured: outside the
+#: model's domain, above its top, or in a column with no usable level.
+NO_DATA_CODE = 0
+#: The first code that carries data, which is ``vmin``. The colour scale
+#: says so (``dataMinLuma``, TerraViz ``docs/protocol/VOLUME.md``), so a
+#: reader can tell "no data here" from "no smoke here" at the cost of
+#: one code of resolution (254 steps between ``vmin`` and ``vmax``).
+DATA_MIN_LUMA = 1
+
+
+def encode_level(values: Any, *, vmin: float, vmax: float) -> Any:
+    """One level's 8-bit codes against the fixed scale.
+
+    NaN (nothing measured) is :data:`NO_DATA_CODE`; ``vmin`` to ``vmax``
+    map linearly onto :data:`DATA_MIN_LUMA` to 255, clamped, which is
+    the inverse of the reader's ``lumaToValue`` with ``dataMinLuma``
+    set. The surface tile is not encoded here: it has its own range in
+    the layout and no missing values.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"a level must be a 2-D grid (got {arr.ndim}-D)")
+    finite = np.isfinite(arr)
+    with np.errstate(invalid="ignore"):
+        t = np.clip((np.where(finite, arr, vmin) - vmin) / (vmax - vmin), 0.0, 1.0)
+    codes = DATA_MIN_LUMA + np.rint(t * (255 - DATA_MIN_LUMA))
+    return np.where(finite, codes, NO_DATA_CODE).astype(np.uint8)
+
+
+def volume_color_scale(scale: dict) -> dict:
+    """The data-encoded colour scale, as a volume's levels are encoded.
+
+    Adds ``dataMinLuma`` for the no-data code. A palette's
+    ``transparentRange`` is dropped: it marks a band of faint *data*,
+    the reader requires it to agree with ``dataMinLuma`` when both are
+    set, and the stops already carry the palette's transparent low end
+    in their alpha, so faint smoke still draws as nothing while its
+    value stays readable.
+    """
+    out = {k: v for k, v in scale.items() if k != "transparentRange"}
+    out["dataMinLuma"] = DATA_MIN_LUMA
+    return out
+
+
 def validate_options(opts: VolumeAtlasOptions) -> CheckedOptions:
     """Every refusal a run can make without data, in one place.
 
@@ -1540,7 +1584,9 @@ def validate_options(opts: VolumeAtlasOptions) -> CheckedOptions:
         )
     )
     color_scale = (
-        build_color_scale(opts.palette, vmin=vmin, vmax=vmax, units=opts.units)
+        volume_color_scale(
+            build_color_scale(opts.palette, vmin=vmin, vmax=vmax, units=opts.units)
+        )
         if opts.color_scale_file
         else None
     )
@@ -1809,10 +1855,12 @@ def build_volume_atlas(
         level_max = np.where(finite, on_heights, -np.inf).max(axis=1)
         max_value = np.maximum(max_value, level_max)
         level_codes = [
-            normalize_to_luma(rg.to_raster(on_heights[i]), vmin=vmin, vmax=vmax)
+            encode_level(rg.to_raster(on_heights[i]), vmin=vmin, vmax=vmax)
             for i in range(len(heights))
         ]
-        above_floor += sum(int(np.count_nonzero(c)) for c in level_codes)
+        above_floor += sum(
+            int(np.count_nonzero(c > DATA_MIN_LUMA)) for c in level_codes
+        )
 
         if surface_codes is None:
             elev = rg.to_raster(surface_geo.astype(np.float32))

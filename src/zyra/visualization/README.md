@@ -60,13 +60,18 @@ Volume atlas (`volume-atlas`)
   Choose `--vmax` from more than one event: 335 ug m-3 in the example is the
   99.9th percentile of one smoke event (7 June 2023), not an operational
   ceiling.
-- Code 0 means four different things, and a reader cannot tell them apart:
-  a value at or below `--vmin` (no smoke), a texel outside the model's
-  domain, a height above the model's top, and a column with no usable level
-  there (an isobaric level under a mountain). All four draw as empty air. A
-  level with no value in more than half its columns is refused, so a target
-  height above the model's top is an error, not an empty tile; so is a run
-  in which no texel of any level codes above 0 (usually `--scale-factor` or
+- Code 0 means no data: a texel outside the model's domain, a height above
+  the model's top, or a column with no usable level there (an isobaric level
+  under a mountain). Data starts at code 1, which is `--vmin`, and runs to
+  255 at `--vmax`; the colour scale says so with `dataMinLuma: 1`, so a
+  reader can say "no data" where it would otherwise say "no smoke". That
+  costs one code: 254 steps between `--vmin` and `--vmax`. A palette's
+  `transparent_range` is left out of the volume's colour scale (a reader
+  requires it to agree with `dataMinLuma`); its transparent low end is still
+  in the stops' alpha, so faint smoke still draws as nothing. A level with
+  no value in more than half its columns is refused, so a target height
+  above the model's top is an error, not an empty tile; so is a run in which
+  no texel of any level codes above `--vmin` (usually `--scale-factor` or
   `--units` against the field's real units).
 - The column is sampled at `--heights` only. A layer thinner than the gap
   between two target heights (a few hundred metres near the ground, 2 km
