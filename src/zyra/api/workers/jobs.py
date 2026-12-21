@@ -544,6 +544,7 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
             old_cwd,
             e,
         )
+    ran_in = Path.cwd()
     try:
         try:
             from zyra.cli import main as cli_main
@@ -603,7 +604,7 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
             out_file = str(dest)
         rec["output_file"] = out_file
         if code == 0:
-            copy_sidecars(job_id, args, since=started)
+            copy_sidecars(job_id, args, since=started, cwd=ran_in)
         if resolved_paths:
             rec["resolved_input_paths"] = resolved_paths
         # Write manifest listing all artifacts

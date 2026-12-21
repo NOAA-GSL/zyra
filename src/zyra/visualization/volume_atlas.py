@@ -1517,6 +1517,16 @@ def validate_options(opts: VolumeAtlasOptions) -> CheckedOptions:
         raise ValueError("--inputs needs at least one GRIB2 source, one per timestep")
     if not str(opts.var or "").strip():
         raise ValueError("--var is required: the field, as the .idx names it")
+    # A blank path would only fail when the run writes to it, after the
+    # fetch and the frames; the API passes these straight through.
+    if not str(opts.output_dir or "").strip():
+        raise ValueError("--output-dir is required: the directory for the atlas frames")
+    if not str(opts.layout_file or "").strip():
+        raise ValueError("--layout-file is required: where to write the layout sidecar")
+    if opts.color_scale_file and not opts.color_scale_file.strip():
+        raise ValueError(
+            "--color-scale-file is blank; leave it out to write no colour scale"
+        )
     heights = check_heights(opts.heights)
     vmin, vmax = float(opts.vmin), float(opts.vmax)
     if not (math.isfinite(vmin) and math.isfinite(vmax) and vmax > vmin):

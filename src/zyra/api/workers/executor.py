@@ -304,6 +304,9 @@ class RunResult:
     argv: list[str] = field(default_factory=list)
     stdout_bytes: bytes = b""
     stderr_bytes: bytes = b""
+    #: The directory the command ran in, which relative paths in its
+    #: arguments name; ``run_cli`` changes into it and back.
+    work_dir: str | None = None
 
 
 class _StdCapture:
@@ -418,6 +421,7 @@ def run_cli(stage: str, command: str, args: dict[str, Any]) -> RunResult:
             old_cwd,
             e,
         )
+    ran_in = str(Path.cwd())
     sys.stdout, sys.stderr = stdout_cap, stderr_cap
     if use_empty_stdin:
         import io as _io
@@ -516,6 +520,7 @@ def run_cli(stage: str, command: str, args: dict[str, Any]) -> RunResult:
             argv=argv,
             stdout_bytes=out_b,
             stderr_bytes=err_b,
+            work_dir=ran_in,
         )
     finally:
         # Restore stdio
@@ -606,7 +611,7 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
         rec["output_file"] = None
     if res.exit_code == 0:
         with contextlib.suppress(Exception):
-            if copy_sidecars(job_id, args, since=started):
+            if copy_sidecars(job_id, args, since=started, cwd=res.work_dir):
                 write_manifest(job_id)
     rec["status"] = "succeeded" if res.exit_code == 0 else "failed"
     rec["updated_at"] = time.time()
@@ -699,7 +704,13 @@ def zip_output_dir(job_id: str, output_dir: str) -> str | None:
 SIDECAR_ARG_KEYS = ("layout_file", "color_scale_file")
 
 
-def copy_sidecars(job_id: str, args: dict[str, Any], *, since: float) -> list[str]:
+def copy_sidecars(
+    job_id: str,
+    args: dict[str, Any],
+    *,
+    since: float,
+    cwd: str | os.PathLike[str] | None = None,
+) -> list[str]:
     """Copy a successful job's sidecar files into its results dir.
 
     A sidecar inside ``output_dir`` is already in that directory's zip and
@@ -708,16 +719,29 @@ def copy_sidecars(job_id: str, args: dict[str, Any], *, since: float) -> list[st
     copied, so a path argument cannot pull an unrelated file into the
     downloadable results. Callers pass only jobs that exited 0. Returns
     the copied paths.
+
+    Relative paths are taken from ``cwd``, the directory the command ran
+    in (default: the current one). The in-memory runners change into a
+    work directory and back before they collect, so the current directory
+    is not where a relative ``layout_file`` was written. A sidecar named
+    ``manifest.json`` is renamed, since :func:`write_manifest` writes that
+    name in the results dir next.
     """
+    base = Path(cwd) if cwd is not None else Path.cwd()
+
+    def _at(value: str) -> Path:
+        p = Path(value)
+        return p if p.is_absolute() else base / p
+
     out_dir = args.get("output_dir")
-    root = Path(out_dir).resolve() if isinstance(out_dir, str) and out_dir else None
+    root = _at(out_dir).resolve() if isinstance(out_dir, str) and out_dir else None
     copied: list[str] = []
     for key in SIDECAR_ARG_KEYS:
         value = args.get(key)
         if not isinstance(value, str) or not value:
             continue
         try:
-            src = Path(value)
+            src = _at(value)
             if not src.is_file() or src.stat().st_mtime < since - 1.0:
                 continue
             real = src.resolve()
@@ -725,7 +749,9 @@ def copy_sidecars(job_id: str, args: dict[str, Any], *, since: float) -> list[st
                 continue
             results_dir = _ensure_results_dir(job_id)
             dest = results_dir / src.name
-            if dest.exists() and dest.resolve() != real:
+            if src.name == "manifest.json" or (
+                dest.exists() and dest.resolve() != real
+            ):
                 dest = results_dir / f"{key}-{src.name}"
             if real != dest.resolve():
                 shutil.copy2(src, dest)

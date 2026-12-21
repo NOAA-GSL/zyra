@@ -111,7 +111,9 @@ Volume atlas (`volume-atlas`)
   checked by the same rules as the CLI. A run takes up to half a minute a
   forecast hour, so send `options: {"mode": "async"}` for more than a few
   hours and follow the job. A successful job's results hold the frames'
-  zip and both sidecars.
+  zip and both sidecars. Relative paths are taken from the API's work
+  directory (`ZYRA_DATA_DIR`), and a sidecar named `manifest.json` is kept
+  under a prefixed name, since the job's own manifest takes that name.
 
 Example (HRRR smoke, two forecast hours):
 
