@@ -12,7 +12,9 @@ except Exception:  # pragma: no cover - fallback for very old Python
 from zyra.visualization.styles import DEFAULT_EXTENT, MAP_STYLES
 
 
-def load_geotiff_array(input_path: str, *, band: int = 1, south_up: bool = True):
+def load_geotiff_array(
+    input_path: str, *, band: int = 1, south_up: bool = True, apply_mask: bool = False
+):
     """Read one band of a GeoTIFF as float32 with nodata mapped to NaN.
 
     NaN renders transparent in the raster visualizers, so warp fill and
@@ -50,6 +52,12 @@ def load_geotiff_array(input_path: str, *, band: int = 1, south_up: bool = True)
         file's own row order — needed when the array is written straight
         to an image rather than drawn with ``origin="lower"``. The
         default preserves the figure path's behaviour exactly.
+    apply_mask : bool, default False
+        Also map to NaN the cells the band's GDAL mask marks invalid (a
+        mask band or ``.msk`` sidecar, as well as the nodata tag). The
+        nodata tag alone is what every caller has always had; the
+        data-encoded heatmap asks for the mask when it keeps a no-data
+        band, since a masked cell would otherwise encode as a value.
 
     Raises
     ------
@@ -72,12 +80,17 @@ def load_geotiff_array(input_path: str, *, band: int = 1, south_up: bool = True)
             )
         arr = ds.read(band).astype("float32")
         nodata = ds.nodata
+        # 0 where GDAL holds the cell invalid: the mask band when there is
+        # one, else the nodata tag, else nothing (all 255).
+        mask = ds.read_masks(band) if apply_mask else None
         # A negative y step means row 0 is the northernmost row.
         north_up = ds.transform.e < 0
     # Map nodata first, while `arr` is still the contiguous buffer this
     # function owns, so the in-place write stays cheap.
     if nodata is not None and not np.isnan(nodata):
         arr[arr == np.float32(nodata)] = np.nan
+    if mask is not None:
+        arr[mask == 0] = np.nan
     # Then reverse to south-up. A reversed slice is a view, so this
     # costs no second allocation; doing it before the write above would
     # have forced a copy of the whole raster.
@@ -98,6 +111,7 @@ def load_data_array(
     xarray_engine: str | None = None,
     band: int = 1,
     geotiff_south_up: bool = True,
+    geotiff_apply_mask: bool = False,
 ):
     """Load a 2D array from a ``.nc``/``.nc4``, ``.npy``, or GeoTIFF file.
 
@@ -119,6 +133,10 @@ def load_data_array(
         ``origin="lower"``. Pass ``False`` to get the file's own
         orientation, which is what anything writing a raster straight to
         an image file needs.
+    geotiff_apply_mask : bool, default False
+        Map cells the GeoTIFF band's GDAL mask marks invalid to NaN as
+        well as nodata-tagged ones (:func:`load_geotiff_array`'s
+        ``apply_mask``).
 
     Returns
     -------
@@ -151,7 +169,12 @@ def load_data_array(
 
         return np.load(input_path)
     if lower.endswith((".tif", ".tiff")):
-        return load_geotiff_array(input_path, band=band, south_up=geotiff_south_up)
+        return load_geotiff_array(
+            input_path,
+            band=band,
+            south_up=geotiff_south_up,
+            apply_mask=geotiff_apply_mask,
+        )
     raise ValueError("Unsupported input file; use .nc, .nc4, .npy, .tif, or .tiff")
 
 

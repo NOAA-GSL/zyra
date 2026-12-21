@@ -145,7 +145,21 @@ def register_cli(subparsers: Any) -> None:
         dest="color_scale_file",
         help=(
             "Write the palette + scale sidecar JSON for --data-encoded "
-            "(stops, vmin, vmax, units, transparentRange)"
+            "(stops, vmin, vmax, units, transparentRange, dataMinLuma)"
+        ),
+    )
+    p_hm.add_argument(
+        "--data-min-luma",
+        dest="data_min_luma",
+        type=int,
+        default=None,
+        help=(
+            "With --data-encoded, keep the codes below N for missing data "
+            "(NaN, masked, GeoTIFF nodata) and map --vmin..--vmax onto N..255, "
+            "so a reader can tell 'no data here' from the bottom of the scale. "
+            "The sidecar declares it as dataMinLuma. 1 is enough; 0, like "
+            "leaving it out, reserves nothing and missing data shares code 0 "
+            "with --vmin"
         ),
     )
     p_hm.add_argument("--colorbar", action="store_true")
