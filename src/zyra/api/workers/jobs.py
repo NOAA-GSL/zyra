@@ -16,6 +16,7 @@ from typing import Any
 
 from zyra.api.workers.executor import (
     _args_dict_to_argv,
+    copy_sidecars,
     resolve_upload_placeholders,
     write_manifest,
     zip_output_dir,
@@ -227,6 +228,7 @@ def run_cli_job(
     stderr_buf = _PubTee(channel, "stderr") if channel else io.StringIO()
     old_out, old_err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = stdout_buf, stderr_buf
+    started = time.time()
     try:
         code = 0
         try:
@@ -296,6 +298,8 @@ def run_cli_job(
                 out_file = str(dest)
             if out_file:
                 payload["output_file"] = out_file
+            if code == 0:
+                copy_sidecars(job_id, args, since=started)
             # Write manifest listing all artifacts
             with contextlib.suppress(Exception):
                 write_manifest(job_id)
@@ -519,6 +523,7 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
     old_out, old_err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = out_buf, err_buf
     code = 0
+    started = time.time()
     # Ensure a stable working directory for job execution
     old_cwd = Path.cwd()
     # Default defensively; override from env if available
@@ -597,6 +602,8 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
             dest.write_text(rec.get("stdout", ""), encoding="utf-8")
             out_file = str(dest)
         rec["output_file"] = out_file
+        if code == 0:
+            copy_sidecars(job_id, args, since=started)
         if resolved_paths:
             rec["resolved_input_paths"] = resolved_paths
         # Write manifest listing all artifacts

@@ -82,6 +82,11 @@ class VisualizeInteractiveRun(DomainRunRequest):
     args: da.VisualizeInteractiveArgs  # type: ignore[assignment]
 
 
+class VisualizeVolumeAtlasRun(DomainRunRequest):
+    tool: Literal["volume-atlas"]
+    args: da.VisualizeVolumeAtlasArgs  # type: ignore[assignment]
+
+
 # Process
 class ProcessDecodeGrib2Run(DomainRunRequest):
     tool: Literal["decode-grib2"]

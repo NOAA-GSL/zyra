@@ -639,6 +639,107 @@ class VisualizeComposeVideoArgs(BaseModel):
         return v
 
 
+class VisualizeVolumeAtlasArgs(BaseModel):
+    """``visualize volume-atlas``: a TerraViz volume atlas and its sidecars.
+
+    The rules a layout must meet are the core module's (``volume_atlas``),
+    called here rather than restated, so the API and the CLI refuse the
+    same requests for the same reasons.
+    """
+
+    inputs: list[str] = Field(
+        description="GRIB2 sources, one per timestep in time order (URLs or paths with a .idx)"
+    )
+    output_dir: str = Field(description="Directory for the atlas frames (PNG)")
+    output_names: list[str] | None = Field(
+        default=None,
+        description="Frame filenames, one per input, in order; they must sort into time order",
+    )
+    layout_file: str = Field(description="Write the volume layout sidecar JSON")
+    color_scale_file: str | None = Field(
+        default=None, description="Write the palette + scale sidecar JSON"
+    )
+    var: str = Field(description="The field, as the .idx names it (e.g. MASSDEN)")
+    height_var: str | None = None
+    surface_height: str | None = None
+    near_surface: str | None = None
+    level_type: str | None = None
+    heights: list[float] | None = Field(
+        default=None, description="Target heights above ground, metres, rising"
+    )
+    vmin: float = Field(description="Fixed minimum of the scale (never autoscaled)")
+    vmax: float = Field(description="Fixed maximum of the scale (never autoscaled)")
+    scale_factor: float | None = None
+    units: str | None = None
+    cmap_file: str | None = Field(
+        default=None,
+        description="Palette JSON (classified or continuous); path or http(s)/s3 URL",
+    )
+    extent: list[float] | None = Field(
+        default=None,
+        description="[west,east,south,north]; default: the source's extent",
+    )
+    frame: str | None = None
+    gutter: int | None = None
+    frames_per_step: int | None = None
+    grid: str | None = Field(default=None, description="COLSxROWS")
+    extinction: str | None = None
+    default_exaggeration: float | None = None
+    unsigned: bool | None = None
+
+    @field_validator("extent")
+    @classmethod
+    def _extent_len(cls, v: list[float] | None):
+        if v is not None and len(v) != 4:
+            raise ValueError("extent must have 4 numbers: [west,east,south,north]")
+        return v
+
+    @model_validator(mode="after")
+    def _volume_rules(self):  # type: ignore[override]
+        from zyra.visualization import volume_atlas as va
+
+        # The core's own data-free checks, the ones the CLI and the run
+        # make (`validate_options`): the inputs, the scale and its units,
+        # the box, the plan, the frame names, the layout's length. The
+        # palette is fetched only when the run starts, so it is checked
+        # then.
+        defaults = va.VolumeAtlasOptions(
+            inputs=[], output_dir="", layout_file="", var="", vmin=0, vmax=1
+        )
+        va.validate_options(
+            va.VolumeAtlasOptions(
+                inputs=list(self.inputs),
+                output_dir=self.output_dir,
+                layout_file=self.layout_file,
+                var=self.var,
+                vmin=self.vmin,
+                vmax=self.vmax,
+                output_names=self.output_names,
+                color_scale_file=self.color_scale_file,
+                level_type=self.level_type,
+                heights=list(self.heights)
+                if self.heights is not None
+                else defaults.heights,
+                scale_factor=self.scale_factor
+                if self.scale_factor is not None
+                else defaults.scale_factor,
+                units=self.units,
+                extent=self.extent,
+                frame=self.frame or defaults.frame,
+                gutter=self.gutter if self.gutter is not None else defaults.gutter,
+                frames_per_step=self.frames_per_step,
+                grid=self.grid,
+                extinction=self.extinction,
+                default_exaggeration=self.default_exaggeration,
+            )
+        )
+        return self
+
+    @model_validator(mode="after")
+    def _check_output_names(self):  # type: ignore[override]
+        return _validate_batch_output_names(self)
+
+
 class VisualizeInteractiveArgs(BaseModel):
     input: str
     output: str
@@ -1001,6 +1102,8 @@ def resolve_model(stage: str, tool: str) -> type[BaseModel] | None:
         return VisualizeComposeVideoArgs
     if key == ("visualize", "interactive"):
         return VisualizeInteractiveArgs
+    if key == ("visualize", "volume-atlas"):
+        return VisualizeVolumeAtlasArgs
     if key == ("decimate", "local"):
         return DecimateLocalArgs
     if key == ("decimate", "s3"):
