@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,32 @@ def test_copy_sidecars_never_takes_the_manifest_name(tmp_path, results):
     assert "layout_file-manifest.json" in _manifest(job_dir)
 
 
+def test_copy_sidecars_never_overwrites_a_prefixed_name(tmp_path, results):
+    # The layout already holds the name the reserved manifest.json would
+    # fall back to; the scale takes the next unused one.
+    a = tmp_path / "a" / "color_scale_file-manifest.json"
+    b = tmp_path / "b" / "manifest.json"
+    for path, text in ((a, "layout"), (b, "scale")):
+        path.parent.mkdir()
+        path.write_text(text)
+    jid = jb.submit_job("visualize", "volume-atlas", {})
+    copied = ex.copy_sidecars(
+        jid, {"layout_file": str(a), "color_scale_file": str(b)}, since=0.0
+    )
+    job_dir = results / jid
+    assert [Path(p).name for p in copied] == [
+        "color_scale_file-manifest.json",
+        "color_scale_file-2-manifest.json",
+    ]
+    assert (job_dir / "color_scale_file-manifest.json").read_text() == "layout"
+    assert (job_dir / "color_scale_file-2-manifest.json").read_text() == "scale"
+
+
+def _zipped(job_dir: Path, jid: str) -> list[str]:
+    with zipfile.ZipFile(job_dir / f"{jid}.zip") as zf:
+        return sorted(zf.namelist())
+
+
 def _relative_atlas_args() -> dict[str, str]:
     return {
         "output_dir": "frames",
@@ -162,7 +189,9 @@ def test_in_memory_job_keeps_relative_sidecars(tmp_path, results, monkeypatch):
     jid = jb.submit_job("visualize", "volume-atlas", {})
     jb.start_job(jid, "visualize", "volume-atlas", args)
     assert (tmp_path / "work" / "layout.json").exists()
+    assert not (tmp_path / "frames").exists()  # the caller's dir holds none
     job_dir = results / jid
+    assert _zipped(job_dir, jid) == ["m.f01.png"]
     assert (job_dir / "layout.json").exists() and (job_dir / "scale.json").exists()
     assert "layout.json" in _manifest(job_dir)
 
@@ -174,9 +203,36 @@ def test_executor_job_keeps_relative_sidecars(tmp_path, results, monkeypatch):
     jid = ex.submit_job("visualize", "volume-atlas", args)
     ex.start_job(jid, "visualize", "volume-atlas", args)
     assert (tmp_path / "work" / "layout.json").exists()
+    assert not (tmp_path / "frames").exists()  # the caller's dir holds none
     job_dir = results / jid
+    assert _zipped(job_dir, jid) == ["m.f01.png"]
+    assert ex.get_job(jid)["output_file"] == str(job_dir / f"{jid}.zip")
     assert (job_dir / "layout.json").exists() and (job_dir / "scale.json").exists()
     assert "layout.json" in _manifest(job_dir)
+
+
+def _write_relative_output(argv):
+    Path("heat.png").write_bytes(b"\x89PNG\r\n\x1a\n")  # in the job's work dir
+    return 0
+
+
+def test_in_memory_job_keeps_a_relative_output_file(tmp_path, results, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(zyra.cli, "main", _write_relative_output)
+    jid = jb.submit_job("visualize", "heatmap", {})
+    jb.start_job(jid, "visualize", "heatmap", {"output": "heat.png"})
+    assert jb.get_job(jid)["output_file"] == str(results / jid / "heat.png")
+    assert (results / jid / "heat.png").exists()
+
+
+def test_executor_job_keeps_a_relative_output_file(tmp_path, results, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ex, "cli_main", _write_relative_output)
+    args = {"output": "heat.png"}
+    jid = ex.submit_job("visualize", "heatmap", args)
+    ex.start_job(jid, "visualize", "heatmap", args)
+    assert ex.get_job(jid)["output_file"] == str(results / jid / "heat.png")
+    assert (results / jid / "heat.png").exists()
 
 
 def test_in_memory_job_keeps_its_sidecars(tmp_path, results, monkeypatch):

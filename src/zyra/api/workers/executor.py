@@ -698,6 +698,41 @@ def zip_output_dir(job_id: str, output_dir: str) -> str | None:
         return None
 
 
+def resolve_run_path(value: str, cwd: str | os.PathLike[str] | None = None) -> Path:
+    """A path argument as the command saw it.
+
+    A relative path is taken from ``cwd``, the directory the command ran
+    in (default: the current one). The in-memory runners change into a
+    work directory to run a command and back before they collect its
+    outputs, so a relative ``output_dir`` or ``layout_file`` names a
+    place under the work directory, not under the caller's.
+    """
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    return (Path(cwd) if cwd is not None else Path.cwd()) / path
+
+
+def _sidecar_dest(results_dir: Path, name: str, key: str, real: Path) -> Path:
+    """An unused name for a sidecar in the results dir.
+
+    The sidecar's own name, unless it is ``manifest.json`` (which
+    :func:`write_manifest` writes next) or another file holds it; then
+    ``{key}-{name}``, then ``{key}-2-{name}`` and so on. A name already
+    holding this very file is reused.
+    """
+    candidates = [] if name == "manifest.json" else [name]
+    candidates.append(f"{key}-{name}")
+    n = 2
+    while True:
+        for candidate in candidates:
+            dest = results_dir / candidate
+            if not dest.exists() or dest.resolve() == real:
+                return dest
+        candidates = [f"{key}-{n}-{name}"]
+        n += 1
+
+
 #: Arguments naming a file a command writes beside its main output, one
 #: that a reader needs to interpret it (``visualize volume-atlas``'s
 #: layout and colour scale, ``heatmap --data-encoded``'s colour scale).
@@ -723,36 +758,29 @@ def copy_sidecars(
     Relative paths are taken from ``cwd``, the directory the command ran
     in (default: the current one). The in-memory runners change into a
     work directory and back before they collect, so the current directory
-    is not where a relative ``layout_file`` was written. A sidecar named
-    ``manifest.json`` is renamed, since :func:`write_manifest` writes that
-    name in the results dir next.
+    is not where a relative ``layout_file`` was written. A sidecar whose
+    name is taken, or is ``manifest.json`` (which :func:`write_manifest`
+    writes next), is stored under an unused prefixed name.
     """
-    base = Path(cwd) if cwd is not None else Path.cwd()
-
-    def _at(value: str) -> Path:
-        p = Path(value)
-        return p if p.is_absolute() else base / p
-
     out_dir = args.get("output_dir")
-    root = _at(out_dir).resolve() if isinstance(out_dir, str) and out_dir else None
+    root = (
+        resolve_run_path(out_dir, cwd).resolve()
+        if isinstance(out_dir, str) and out_dir
+        else None
+    )
     copied: list[str] = []
     for key in SIDECAR_ARG_KEYS:
         value = args.get(key)
         if not isinstance(value, str) or not value:
             continue
         try:
-            src = _at(value)
+            src = resolve_run_path(value, cwd)
             if not src.is_file() or src.stat().st_mtime < since - 1.0:
                 continue
             real = src.resolve()
             if root is not None and root in real.parents:
                 continue
-            results_dir = _ensure_results_dir(job_id)
-            dest = results_dir / src.name
-            if src.name == "manifest.json" or (
-                dest.exists() and dest.resolve() != real
-            ):
-                dest = results_dir / f"{key}-{src.name}"
+            dest = _sidecar_dest(_ensure_results_dir(job_id), src.name, key, real)
             if real != dest.resolve():
                 shutil.copy2(src, dest)
             copied.append(str(dest))
@@ -771,10 +799,12 @@ def _maybe_copy_output(args: dict[str, Any], res: RunResult, job_id: str) -> str
     Returns the persisted file path (str) or None.
     """
     out_path = None
+    # Relative paths name places in the directory the command ran in.
+    ran_in = res.work_dir
     # 1) Zip output_dir if present
     out_dir = args.get("output_dir")
-    if isinstance(out_dir, str):
-        z = zip_output_dir(job_id, out_dir)
+    if isinstance(out_dir, str) and out_dir:
+        z = zip_output_dir(job_id, str(resolve_run_path(out_dir, ran_in)))
         if z:
             return z
     candidates = []
@@ -788,7 +818,7 @@ def _maybe_copy_output(args: dict[str, Any], res: RunResult, job_id: str) -> str
         candidates.append(args.get("path"))
     for p in candidates:
         try:
-            if p and Path(p).is_file():
+            if p and resolve_run_path(p, ran_in).is_file():
                 out_path = p
                 break
         except Exception:
@@ -797,7 +827,7 @@ def _maybe_copy_output(args: dict[str, Any], res: RunResult, job_id: str) -> str
     if out_path:
         # Copy preserving extension
         try:
-            src = Path(out_path)
+            src = resolve_run_path(out_path, ran_in)
             dest = results_dir / src.name
             if src.resolve() != dest.resolve():
                 shutil.copy2(src, dest)

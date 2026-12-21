@@ -17,6 +17,7 @@ from typing import Any
 from zyra.api.workers.executor import (
     _args_dict_to_argv,
     copy_sidecars,
+    resolve_run_path,
     resolve_upload_placeholders,
     write_manifest,
     zip_output_dir,
@@ -574,9 +575,11 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
         results_dir = results_root / job_id
         results_dir.mkdir(parents=True, exist_ok=True)
         out_file = None
-        # Zip output_dir first if present
-        if isinstance(args.get("output_dir"), str):
-            z = zip_output_dir(job_id, args.get("output_dir"))
+        # Relative paths name places in the work dir the command ran in,
+        # not the directory restored above.
+        out_dir = args.get("output_dir")
+        if isinstance(out_dir, str) and out_dir:
+            z = zip_output_dir(job_id, str(resolve_run_path(out_dir, ran_in)))
             if z:
                 out_file = z
         candidates = []
@@ -588,8 +591,8 @@ def start_job(job_id: str, stage: str, command: str, args: dict[str, Any]) -> No
             candidates.append(args.get("path"))
         for p in candidates:
             try:
-                if p and Path(p).is_file():
-                    src = Path(p)
+                if p and resolve_run_path(p, ran_in).is_file():
+                    src = resolve_run_path(p, ran_in)
                     dest = results_dir / src.name
                     if src.resolve() != dest.resolve():
                         shutil.copy2(src, dest)
