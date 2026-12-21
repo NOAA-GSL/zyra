@@ -48,7 +48,11 @@ Data-encoded heatmap (`heatmap --data-encoded`)
   values still draw as nothing. A reader then reports those faint values as
   numbers over a cell it draws as empty, where without the band it said
   "less than" the first value drawn. This is the rule `volume-atlas`
-  follows.
+  follows. A cell a GeoTIFF's GDAL mask marks invalid counts as missing
+  too when a band is kept.
+- The band is exact in the PNGs. A lossy video encode can move code 0 up a
+  code or two along the edge of a missing area (and a code 1 down to 0), so
+  check the band in the decoded video before relying on it there.
 - A band needs missing data to reach the heatmap as missing. `process
   reproject` fills cells outside the source with the source's own nodata
   value, or with 0 when it has none; a cell filled with 0 arrives as a
@@ -158,4 +162,5 @@ Each texel is about 6.5 km east-west by 7.2 km north-south, a little over
 twice HRRR's 3 km. The 2D companion TerraViz shows beside the volume comes
 from the existing path (`process convert-format` of `COLMD:entire atmosphere`,
 `process reproject --dst-nodata nan`, `heatmap --data-encoded
---data-min-luma 1`), so outside HRRR's domain reads as no data in both.
+--data-min-luma 1 --color-scale-file <sidecar>`, publishing the sidecar
+with the frames), so outside HRRR's domain reads as no data in both.
