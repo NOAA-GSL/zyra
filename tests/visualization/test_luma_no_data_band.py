@@ -116,6 +116,13 @@ class TestEncoding:
         codes = normalize_to_luma(data, vmin=300, vmax=250, data_min_luma=1)
         assert codes.tolist() == [[1, 255, NO_DATA_CODE]]
 
+    def test_the_input_is_left_as_it_was(self):
+        # The encoder works in place on its own buffer, never the caller's.
+        data = np.array([[np.nan, 5.0], [10.0, -1.0]])
+        before = data.copy()
+        normalize_to_luma(data, vmin=0, vmax=10, data_min_luma=1)
+        assert np.array_equal(data, before, equal_nan=True)
+
     @pytest.mark.parametrize("lo", [1, 12, 100])
     def test_round_trip_with_a_band(self, lo):
         """Decode as TerraViz's ``lumaToValue`` does with ``dataMinLuma``.
@@ -320,6 +327,55 @@ class TestCli:
                 [NO_DATA_CODE, 1, 255],
                 [1, 128, NO_DATA_CODE],
             ]
+
+    def test_a_gdal_masked_cell_is_missing_only_when_a_band_is_kept(self, tmp_path):
+        """A cell invalid only by the band's GDAL mask (no nodata tag) and a
+        valid cell storing the same value: with a band, the masked one is
+        missing; without one, both encode as they always did."""
+        pytest.importorskip("PIL")
+        rasterio = pytest.importorskip("rasterio")
+        from PIL import Image
+        from rasterio.crs import CRS
+        from rasterio.transform import from_bounds
+
+        from zyra.visualization.cli_heatmap import handle_heatmap
+
+        tif = tmp_path / "masked.tif"
+        data = np.array([[1.0, 1.0], [2.0, 0.0]], dtype="float32")
+        with rasterio.open(
+            tif,
+            "w",
+            driver="GTiff",
+            width=2,
+            height=2,
+            count=1,
+            dtype="float32",
+            crs=CRS.from_epsg(4326),
+            transform=from_bounds(0, 0, 2, 2, 2, 2),
+        ) as dst:
+            dst.write(data, 1)
+            # Row 0, column 0 is invalid by the mask alone.
+            dst.write_mask(np.array([[0, 255], [255, 255]], dtype="uint8"))
+        with rasterio.open(tif) as ds:
+            assert ds.nodata is None
+            assert ds.read_masks(1)[0, 0] == 0
+
+        def codes(**band):
+            out = tmp_path / f"out{len(band)}.png"
+            ns = _ns(
+                input=str(tif),
+                output=str(out),
+                data_encoded=True,
+                vmin=0,
+                vmax=2,
+                **band,
+            )
+            assert handle_heatmap(ns) == 0
+            with Image.open(out) as im:
+                return np.asarray(im).tolist()
+
+        assert codes(data_min_luma=1) == [[NO_DATA_CODE, 128], [255, 1]]
+        assert codes() == [[128, 128], [255, 0]]
 
     def test_a_band_without_a_sidecar_warns_that_one_written_later_needs_it(
         self, tmp_path, caplog

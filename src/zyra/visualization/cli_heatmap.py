@@ -269,6 +269,11 @@ def _handle_data_encoded(ns) -> int:
             xarray_engine=getattr(ns, "xarray_engine", None),
             band=getattr(ns, "band", 1),
             geotiff_south_up=False,
+            # With a no-data band, a cell GDAL masks as invalid has to
+            # reach the encoder as missing, or it is written as a value.
+            # Without one, missing and vmin share code 0 anyway, so the
+            # mask is left alone and those frames stay as they were.
+            geotiff_apply_mask=bool(data_min_luma),
         )
 
     def _write(src: str, dest: str) -> str:

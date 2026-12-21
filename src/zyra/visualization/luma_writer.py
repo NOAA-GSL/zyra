@@ -104,18 +104,24 @@ def normalize_to_luma(
     arr = np.asarray(data)
     if np.ma.isMaskedArray(data):
         arr = np.ma.filled(data.astype("float64"), np.nan)
-    arr = arr.astype("float64", copy=False)
     if arr.ndim != 2:
         raise ValueError(f"Data must be a 2-D grid for luma output (got {arr.ndim}-D)")
 
-    # NaN survives clip; mask it before the arithmetic so nodata lands
-    # on NO_DATA_CODE whatever the band. With lo 0 this is
-    # rint(t * 255), the expression it has always been.
-    nodata = np.isnan(arr)
-    t = (np.where(nodata, float(vmin), arr) - float(vmin)) / span
-    t = np.clip(t, 0.0, 1.0)
-    codes = lo + np.rint(t * (255.0 - lo))
-    return np.where(nodata, NO_DATA_CODE, codes).astype("uint8")
+    # One float64 working buffer, made by the first subtraction straight
+    # from the input's own dtype and updated in place after that: a
+    # 4096x2048 float64 temporary is 64 MiB. NaN survives the clip, the
+    # scaling and the rounding, so it is mapped to NO_DATA_CODE once, at
+    # the end. With lo 0 this is rint(t * 255), the expression it has
+    # always been.
+    t = np.subtract(arr, float(vmin), dtype="float64")
+    t /= span
+    np.clip(t, 0.0, 1.0, out=t)
+    t *= 255.0 - lo
+    np.rint(t, out=t)
+    if lo:
+        t += lo
+    t[np.isnan(t)] = NO_DATA_CODE
+    return t.astype("uint8")
 
 
 def resize_nearest(codes, width: int | None, height: int | None):
