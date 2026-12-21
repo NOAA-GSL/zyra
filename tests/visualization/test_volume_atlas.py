@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -993,7 +994,7 @@ def test_round_trip_within_one_code(tmp_path):
     model = _Model()
     opts, summary = _run(tmp_path, model)
     assert model.fetched == opts.inputs
-    assert [p.rsplit("/", 1)[-1] for p in summary["outputs"]] == [
+    assert [Path(p).name for p in summary["outputs"]] == [
         "m.t00z.f01.png",
         "m.t00z.f02.png",
     ]
@@ -1124,7 +1125,7 @@ def test_near_surface_record_is_used_only_where_the_lowest_level_is_above_it(
 def test_several_frames_a_step_carry_a_header_and_suffixed_names(tmp_path):
     model = _Model()
     _, summary = _run(tmp_path, model, frames_per_step=2)
-    names = [p.rsplit("/", 1)[-1] for p in summary["outputs"]]
+    names = [Path(p).name for p in summary["outputs"]]
     assert names == [
         "m.t00z.f01_f0.png",
         "m.t00z.f01_f1.png",
