@@ -124,6 +124,17 @@ class VisualizeHeatmapArgs(BaseModel):
         default=None,
         description="Write the palette + scale sidecar JSON for data_encoded",
     )
+    # Strict, so the API refuses what the CLI's type=int refuses: lax
+    # mode would turn true into 1 and "1.0" into 1 before the range
+    # check below ever saw them.
+    data_min_luma: int | None = Field(
+        default=None,
+        strict=True,
+        description=(
+            "With data_encoded, keep the codes below this for missing data and "
+            "map vmin..vmax onto it..255 (sidecar dataMinLuma); 0 reserves nothing"
+        ),
+    )
     colorbar: bool | None = None
     label: str | None = None
     units: str | None = None
@@ -139,6 +150,15 @@ class VisualizeHeatmapArgs(BaseModel):
     def _data_encoded_needs_range(self):  # type: ignore[override]
         if self.data_encoded and (self.vmin is None or self.vmax is None):
             raise ValueError("data_encoded requires both vmin and vmax")
+        if self.data_min_luma is not None:
+            if not self.data_encoded:
+                raise ValueError(
+                    "data_min_luma applies to data_encoded frames; a picture has no "
+                    "codes to reserve"
+                )
+            from zyra.visualization.luma_writer import check_data_min_luma
+
+            check_data_min_luma(self.data_min_luma, name="data_min_luma")
         # width/height/dpi size a matplotlib figure. A data-encoded
         # frame is written at the source grid and never builds one, so
         # accepting them would promise a size that is never applied.

@@ -57,6 +57,13 @@ def _handle_heatmap_impl(ns) -> int:
     # impossible to invoke even though _sample_palette handles it.
     if getattr(ns, "data_encoded", False):
         return _handle_data_encoded(ns)
+    # A no-data band is a property of the code space, and a picture has
+    # none. Accepting it here would read as a band the frame never got.
+    if getattr(ns, "data_min_luma", None) is not None:
+        raise ValueError(
+            "--data-min-luma applies to --data-encoded frames; a picture has no codes "
+            "to reserve"
+        )
 
     from zyra.visualization.cli_utils import resolve_cmap_args, resolve_extent
 
@@ -227,13 +234,17 @@ def _handle_data_encoded(ns) -> int:
     matters more than before, since the frames are now unreadable by
     eye.
     """
-    from zyra.visualization.luma_writer import write_luma_png
+    from zyra.visualization.luma_writer import check_data_min_luma, write_luma_png
 
     vmin = getattr(ns, "vmin", None)
     vmax = getattr(ns, "vmax", None)
     if vmin is None or vmax is None:
         raise ValueError("--vmin and --vmax are required with --data-encoded")
     _reject_figure_canvas_args(ns)
+    # Checked before any frame is written, so a bad band fails the run
+    # rather than leaving frames with no sidecar to match them.
+    data_min_luma = getattr(ns, "data_min_luma", None)
+    data_min_luma = check_data_min_luma(0 if data_min_luma is None else data_min_luma)
 
     palette = None
     cmap_file = getattr(ns, "cmap_file", None)
@@ -271,7 +282,13 @@ def _handle_data_encoded(ns) -> int:
         # wanted, where the resampling is a deliberate, inspectable
         # step rather than a side effect of a canvas default.
         arr = _load(src)
-        out = write_luma_png(arr, dest, vmin=float(vmin), vmax=float(vmax))
+        out = write_luma_png(
+            arr,
+            dest,
+            vmin=float(vmin),
+            vmax=float(vmax),
+            data_min_luma=data_min_luma,
+        )
         logging.info("+ data-encoded %s at %dx%d", dest, arr.shape[1], arr.shape[0])
         return out
 
@@ -302,16 +319,19 @@ def _handle_data_encoded(ns) -> int:
         logging.info(out)
         outputs.append(out)
 
-    _maybe_write_color_scale(ns, palette, vmin, vmax)
+    _maybe_write_color_scale(ns, palette, vmin, vmax, data_min_luma)
     return 0
 
 
-def _maybe_write_color_scale(ns, palette, vmin, vmax) -> None:
+def _maybe_write_color_scale(ns, palette, vmin, vmax, data_min_luma=0) -> None:
     """Write the sidecar when --color-scale-file was requested.
 
     Optional, so a caller can render frames in one invocation and the
     sidecar in another — but a data-encoded dataset published without
     one renders as raw grayscale, so the omission is worth a warning.
+    A sidecar written separately has to be given the frames'
+    ``--data-min-luma`` too: one that leaves the band out shifts every
+    value the reader reports by the band's width.
     """
     from zyra.visualization.luma_writer import build_color_scale
 
@@ -321,9 +341,21 @@ def _maybe_write_color_scale(ns, palette, vmin, vmax) -> None:
             "--data-encoded without --color-scale-file: the frames carry "
             "values but nothing describes the palette or scale"
         )
+        if data_min_luma:
+            logging.warning(
+                "the frames reserve codes below %d for missing data: a sidecar "
+                "written separately needs --data-min-luma %d too, or every value "
+                "a reader reports is shifted",
+                data_min_luma,
+                data_min_luma,
+            )
         return
     scale = build_color_scale(
-        palette, vmin=float(vmin), vmax=float(vmax), units=getattr(ns, "units", None)
+        palette,
+        vmin=float(vmin),
+        vmax=float(vmax),
+        units=getattr(ns, "units", None),
+        data_min_luma=data_min_luma,
     )
     Path(dest).parent.mkdir(parents=True, exist_ok=True)
     Path(dest).write_text(json.dumps(scale), encoding="utf-8")

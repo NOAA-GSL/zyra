@@ -32,6 +32,30 @@ Presets (`compose-video`)
 - A preset supplies defaults, not a cage: explicit flags such as `--fps`
   or `--size WIDTHxHEIGHT` override individual preset values.
 
+Data-encoded heatmap (`heatmap --data-encoded`)
+- Writes the value instead of a picture: an 8-bit grayscale PNG per input at
+  the source grid, its luma the value normalised against the fixed
+  `--vmin`/`--vmax`, and with `--color-scale-file` the palette + scale sidecar
+  a TerraViz node colours it with (`--cmap-file` for the palette).
+- Missing data (NaN, a masked cell, a GeoTIFF's nodata value) is written as
+  code 0. With no band that is also `--vmin`, so a reader cannot tell "no
+  data here" from "the bottom of the scale" and says both. `--data-min-luma 1`
+  keeps code 0 for missing data alone: `--vmin` is code 1, `--vmax` 255, and
+  the sidecar declares `dataMinLuma: 1`, at the cost of one code of
+  resolution. A palette's `transparent_range` is then left out of the
+  sidecar unless it ends exactly at the band (a reader requires the two to
+  agree); its transparent low end is still in the stops' alpha, so faint
+  values still draw as nothing. A reader then reports those faint values as
+  numbers over a cell it draws as empty, where without the band it said
+  "less than" the first value drawn. This is the rule `volume-atlas`
+  follows.
+- A band needs missing data to reach the heatmap as missing. `process
+  reproject` fills cells outside the source with the source's own nodata
+  value, or with 0 when it has none; a cell filled with 0 arrives as a
+  measured 0. Pass `--dst-nodata nan` (float sources) or any tagged value
+  the data never takes (`--dst-nodata -9999`): the heatmap reads a
+  GeoTIFF's tagged nodata as missing.
+
 Volume atlas (`volume-atlas`)
 - Writes what a TerraViz 3D volume needs: one or more grayscale atlas frames
   per timestep (every level of the field as a tile, plus a static
@@ -133,4 +157,5 @@ fetching about 146 MB a forecast hour in 15 to 30 s (most of it the fetch).
 Each texel is about 6.5 km east-west by 7.2 km north-south, a little over
 twice HRRR's 3 km. The 2D companion TerraViz shows beside the volume comes
 from the existing path (`process convert-format` of `COLMD:entire atmosphere`,
-`process reproject`, `heatmap --data-encoded`).
+`process reproject --dst-nodata nan`, `heatmap --data-encoded
+--data-min-luma 1`), so outside HRRR's domain reads as no data in both.

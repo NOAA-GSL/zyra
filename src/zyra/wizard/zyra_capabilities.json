@@ -3168,6 +3168,7 @@
           "--vmax",
           "--data-encoded",
           "--color-scale-file",
+          "--data-min-luma",
           "--colorbar",
           "--label",
           "--units",
@@ -3271,7 +3272,11 @@
         "type": "bool",
         "default": false
       },
-      "--color-scale-file": "Write the palette + scale sidecar JSON for --data-encoded (stops, vmin, vmax, units, transparentRange)",
+      "--color-scale-file": "Write the palette + scale sidecar JSON for --data-encoded (stops, vmin, vmax, units, transparentRange, dataMinLuma)",
+      "--data-min-luma": {
+        "help": "With --data-encoded, keep the codes below N for missing data (NaN, masked, GeoTIFF nodata) and map --vmin..--vmax onto N..255, so a reader can tell 'no data here' from the bottom of the scale. The sidecar declares it as dataMinLuma. 1 is enough; 0, like leaving it out, reserves nothing and missing data shares code 0 with --vmin",
+        "type": "int"
+      },
       "--colorbar": {
         "help": "",
         "type": "bool",
@@ -3358,6 +3363,7 @@
         "colorbar",
         "crs",
         "data_encoded",
+        "data_min_luma",
         "dpi",
         "extent",
         "height",
@@ -4894,6 +4900,7 @@
           "--vmax",
           "--data-encoded",
           "--color-scale-file",
+          "--data-min-luma",
           "--colorbar",
           "--label",
           "--units",
@@ -4997,7 +5004,11 @@
         "type": "bool",
         "default": false
       },
-      "--color-scale-file": "Write the palette + scale sidecar JSON for --data-encoded (stops, vmin, vmax, units, transparentRange)",
+      "--color-scale-file": "Write the palette + scale sidecar JSON for --data-encoded (stops, vmin, vmax, units, transparentRange, dataMinLuma)",
+      "--data-min-luma": {
+        "help": "With --data-encoded, keep the codes below N for missing data (NaN, masked, GeoTIFF nodata) and map --vmin..--vmax onto N..255, so a reader can tell 'no data here' from the bottom of the scale. The sidecar declares it as dataMinLuma. 1 is enough; 0, like leaving it out, reserves nothing and missing data shares code 0 with --vmin",
+        "type": "int"
+      },
       "--colorbar": {
         "help": "",
         "type": "bool",

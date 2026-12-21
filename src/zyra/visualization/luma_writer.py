@@ -34,12 +34,43 @@ from typing import Any
 #: luma channel the client samples — more stops cannot express more.
 SIDECAR_STOPS = 256
 
+#: The code NaN, masked and nodata cells are written as, with or without
+#: a no-data band.
+NO_DATA_CODE = 0
+
+#: The widest no-data band a sidecar may declare. At 255 the band would
+#: leave one code for the whole scale, and TerraViz's ``lumaToValue``
+#: divides by ``255 - dataMinLuma``; its parser refuses anything above
+#: 254 for that reason.
+MAX_DATA_MIN_LUMA = 254
+
+
+def check_data_min_luma(data_min_luma: Any, *, name: str = "--data-min-luma") -> int:
+    """The no-data band's width as a code count, or a ``ValueError``.
+
+    0 is no band: the default, and what every frame written before the
+    band existed means. 1 to :data:`MAX_DATA_MIN_LUMA` reserve the codes
+    below it for "nothing measured here". ``name`` is the option as the
+    caller knows it (the API model passes its field name).
+    """
+    if isinstance(data_min_luma, bool) or not isinstance(data_min_luma, int):
+        raise ValueError(
+            f"{name} must be a whole number of codes (got {data_min_luma!r})"
+        )
+    if not 0 <= data_min_luma <= MAX_DATA_MIN_LUMA:
+        raise ValueError(
+            f"{name} must be 0 to {MAX_DATA_MIN_LUMA} (got {data_min_luma}): "
+            "the codes from it to 255 carry the scale"
+        )
+    return data_min_luma
+
 
 def normalize_to_luma(
     data: Any,
     *,
     vmin: float,
     vmax: float,
+    data_min_luma: int = 0,
 ):
     """Normalise ``data`` to 8-bit codes against a fixed scale.
 
@@ -48,10 +79,16 @@ def normalize_to_luma(
     of the same dataset — the value under the cursor would change as
     the animation played, with nothing on screen to indicate it.
 
-    NaN and masked entries become 0, which is both ``vmin`` and the
-    "nothing measured here" code the palette's transparent range
-    covers. Values outside the range clamp rather than wrap, so an
-    outlier reads as saturated instead of as its own opposite.
+    NaN and masked entries become :data:`NO_DATA_CODE` (0). Values
+    outside the range clamp rather than wrap, so an outlier reads as
+    saturated instead of as its own opposite.
+
+    With no band (``data_min_luma`` 0, the default) ``vmin`` is code 0
+    too, so "nothing measured" and "the bottom of the scale" share a
+    code and a reader cannot tell them apart. ``data_min_luma`` N keeps
+    the codes below N for no data and maps ``vmin`` to ``vmax`` onto N
+    to 255, which is the inverse of TerraViz's ``lumaToValue`` with
+    ``dataMinLuma`` set: the price is N codes of resolution.
     """
     import numpy as np
 
@@ -62,6 +99,7 @@ def normalize_to_luma(
         raise ValueError(
             f"--vmin and --vmax must be finite and distinct (got {vmin}, {vmax})"
         )
+    lo = check_data_min_luma(data_min_luma)
 
     arr = np.asarray(data)
     if np.ma.isMaskedArray(data):
@@ -70,11 +108,14 @@ def normalize_to_luma(
     if arr.ndim != 2:
         raise ValueError(f"Data must be a 2-D grid for luma output (got {arr.ndim}-D)")
 
-    t = (arr - float(vmin)) / span
+    # NaN survives clip; mask it before the arithmetic so nodata lands
+    # on NO_DATA_CODE whatever the band. With lo 0 this is
+    # rint(t * 255), the expression it has always been.
+    nodata = np.isnan(arr)
+    t = (np.where(nodata, float(vmin), arr) - float(vmin)) / span
     t = np.clip(t, 0.0, 1.0)
-    # NaN survives clip; zero it explicitly so nodata lands on 0.
-    t = np.where(np.isfinite(t), t, 0.0)
-    return np.rint(t * 255.0).astype("uint8")
+    codes = lo + np.rint(t * (255.0 - lo))
+    return np.where(nodata, NO_DATA_CODE, codes).astype("uint8")
 
 
 def resize_nearest(codes, width: int | None, height: int | None):
@@ -113,11 +154,20 @@ def write_luma_png(
     vmax: float,
     width: int | None = None,
     height: int | None = None,
+    data_min_luma: int = 0,
 ) -> str:
-    """Write ``data`` as an 8-bit grayscale PNG. Returns the path."""
+    """Write ``data`` as an 8-bit grayscale PNG. Returns the path.
+
+    ``data_min_luma`` is :func:`normalize_to_luma`'s no-data band; the
+    sidecar has to declare the same one (:func:`build_color_scale`).
+    """
     from PIL import Image
 
-    codes = resize_nearest(normalize_to_luma(data, vmin=vmin, vmax=vmax), width, height)
+    codes = resize_nearest(
+        normalize_to_luma(data, vmin=vmin, vmax=vmax, data_min_luma=data_min_luma),
+        width,
+        height,
+    )
     # Mode "L" is a single 8-bit channel — no palette, no colour
     # profile, nothing between the array and the file.
     Image.fromarray(codes, mode="L").save(output_path, format="PNG", optimize=True)
@@ -130,6 +180,7 @@ def build_color_scale(
     vmin: float,
     vmax: float,
     units: str | None = None,
+    data_min_luma: int = 0,
 ) -> dict:
     """Build the sidecar the client colours the frames with.
 
@@ -143,7 +194,21 @@ def build_color_scale(
     With no palette the result is a plain black→white ramp, so a
     dataset published without ``--cmap-file`` is still viewable and
     still probeable.
+
+    ``data_min_luma`` above 0 adds ``dataMinLuma``, the frames' no-data
+    band (:func:`normalize_to_luma`). The stops still span ``vmin`` to
+    ``vmax``: the reader maps the data codes onto them. A palette's
+    ``transparentRange`` is kept only where it agrees with the band
+    about where data starts, as TerraViz's parser requires
+    (``ceil(transparentRange * 255) == dataMinLuma``), and otherwise
+    left out. That loses nothing on the globe: it marks a band of faint
+    *data*, and the stops already carry the palette's transparent low
+    end in their alpha, so faint values still draw as nothing while
+    their values stay readable. This is the rule ``volume-atlas``
+    follows for its levels.
     """
+    import math
+
     import numpy as np
 
     span = float(vmax) - float(vmin)
@@ -151,6 +216,7 @@ def build_color_scale(
         raise ValueError(
             f"--vmin and --vmax must be finite and distinct (got {vmin}, {vmax})"
         )
+    lo = check_data_min_luma(data_min_luma)
 
     ts = np.linspace(0.0, 1.0, SIDECAR_STOPS)
     # `span` is only the finite/distinct guard above; pass the caller's
@@ -170,8 +236,10 @@ def build_color_scale(
     if units:
         scale["units"] = str(units)
     transparent = _transparent_range(palette_spec)
-    if transparent:
+    if transparent and (lo == 0 or math.ceil(transparent * 255) == lo):
         scale["transparentRange"] = transparent
+    if lo:
+        scale["dataMinLuma"] = lo
     return scale
 
 
